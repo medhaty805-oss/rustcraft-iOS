@@ -2,19 +2,25 @@
 //! block interaction.
 
 pub mod physics;
+pub mod stats;
 pub mod touch;
 
-use crate::skins::{spawn_player_model, PlayerModel, SkinAssets};
+use crate::skins::{spawn_player_model, ModelAnimation, PlayerModel, SkinAssets};
 use crate::ui::inventory::Inventory;
+use crate::ui::HudMessages;
 use crate::world::raycast::raycast;
-use crate::world::{BlockEdited, BlockId, ChunkAnchor, VoxelWorld};
+use crate::world::{BlockEdited, BlockId, ChunkAnchor, EditCause, VoxelWorld};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::pbr::DistanceFog;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, PrimaryWindow};
-use physics::{Aabb, Body, EYE_HEIGHT};
+use physics::{Aabb, Body, Tuning, EYE_HEIGHT};
+pub use stats::{GameMode, PlayerStats};
 use touch::{Phase, TouchControls, TouchSample};
+
+/// Seconds an arm swing lasts.
+pub const SWING_SECS: f32 = 0.3;
 
 pub const REACH: f32 = 6.0;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
@@ -27,6 +33,10 @@ pub struct Player {
     pub pitch: f32,
     pub body: Body,
     pub third_person: bool,
+    /// Remaining arm-swing time (seconds), set when breaking/placing.
+    pub swing: f32,
+    /// Horizontal speed this frame, drives the walking animation.
+    pub walk_speed: f32,
 }
 
 #[derive(Component)]
@@ -45,6 +55,8 @@ pub struct PlayerInput {
     pub move_axis: Vec2,
     pub look_delta: Vec2,
     pub jump: bool,
+    /// True only on the frame jump was first pressed.
+    pub jump_pressed: bool,
     pub break_block: bool,
     pub place_block: bool,
     pub toggle_view: bool,
@@ -59,6 +71,27 @@ pub struct TouchState(pub TouchControls);
 #[derive(Resource, Default, Debug, Clone)]
 pub struct UiTouchBlockers(pub Vec<Rect>);
 
+/// Set by the UI while a menu, chat or keyboard has focus: gameplay input is
+/// ignored so typing doesn't walk the player around.
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct GameplayInputBlocked(pub bool);
+
+/// Damages the local player (from mobs, mods, the network…).
+#[derive(Event, Clone, Debug)]
+pub struct DamagePlayer {
+    pub amount: f32,
+    pub reason: String,
+}
+
+/// This device's player id: 0 offline and when hosting, the id assigned by
+/// the host when joined.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalPlayerId(pub u32);
+
+/// Moves the local player (commands, network, mods).
+#[derive(Event, Clone, Copy, Debug)]
+pub struct TeleportPlayer(pub Vec3);
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PlayerSet {
     Input,
@@ -72,6 +105,11 @@ impl Plugin for PlayerPlugin {
         app.init_resource::<PlayerInput>()
             .init_resource::<TouchState>()
             .init_resource::<UiTouchBlockers>()
+            .init_resource::<GameplayInputBlocked>()
+            .init_resource::<PlayerStats>()
+            .init_resource::<LocalPlayerId>()
+            .add_event::<DamagePlayer>()
+            .add_event::<TeleportPlayer>()
             .configure_sets(Update, (PlayerSet::Input, PlayerSet::Simulate).chain())
             .add_systems(Startup, spawn_player)
             .add_systems(
@@ -85,6 +123,7 @@ impl Plugin for PlayerPlugin {
                 (
                     apply_look,
                     move_player,
+                    apply_damage_and_teleports,
                     interact_with_blocks,
                     update_selection_box,
                     update_camera_view,
@@ -116,6 +155,7 @@ fn spawn_player(
         .spawn((
             Player::default(),
             ChunkAnchor,
+            crate::entities::Targetable { player_id: 0 },
             Transform::from_translation(feet),
             Visibility::default(),
         ))
@@ -147,7 +187,7 @@ fn spawn_player(
     );
     commands
         .entity(model)
-        .insert((LocalModel, Visibility::Hidden));
+        .insert((LocalModel, Visibility::Hidden, ModelAnimation::default()));
     commands.entity(player).add_child(model);
 
     commands.spawn((
@@ -169,6 +209,7 @@ fn collect_touch_input(
     mut touch: ResMut<TouchState>,
     mut input: ResMut<PlayerInput>,
     blockers: Res<UiTouchBlockers>,
+    blocked: Res<GameplayInputBlocked>,
     windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
 ) {
@@ -200,6 +241,9 @@ fn collect_touch_input(
         });
     }
     let out = touch.take_output(now);
+    if blocked.0 {
+        return;
+    }
     input.move_axis = out.move_axis;
     input.look_delta = out.look_delta;
     input.jump = out.jump;
@@ -217,7 +261,22 @@ fn collect_desktop_input(
     mut input: ResMut<PlayerInput>,
     mut inventory: ResMut<Inventory>,
     blockers: Res<UiTouchBlockers>,
+    blocked: Res<GameplayInputBlocked>,
+    mut jump_was_held: Local<bool>,
 ) {
+    if blocked.0 {
+        motion.clear();
+        wheel.clear();
+        *jump_was_held = input.jump;
+        // Menus and chat need the mouse pointer.
+        if let Ok(mut window) = windows.get_single_mut() {
+            if window.cursor_options.grab_mode != CursorGrabMode::None {
+                window.cursor_options.grab_mode = CursorGrabMode::None;
+                window.cursor_options.visible = true;
+            }
+        }
+        return;
+    }
     let mut axis = Vec2::ZERO;
     if keys.pressed(KeyCode::KeyW) {
         axis.y += 1.0;
@@ -235,6 +294,8 @@ fn collect_desktop_input(
         input.move_axis = axis.normalize();
     }
     input.jump |= keys.pressed(KeyCode::Space);
+    input.jump_pressed = input.jump && !*jump_was_held;
+    *jump_was_held = input.jump;
     input.toggle_view |= keys.just_pressed(KeyCode::F5);
 
     const DIGITS: [KeyCode; 9] = [
@@ -300,13 +361,17 @@ fn move_player(
     time: Res<Time>,
     input: Res<PlayerInput>,
     world: Res<VoxelWorld>,
+    mut stats: ResMut<PlayerStats>,
+    mut damage: EventWriter<DamagePlayer>,
     mut players: Query<(&mut Player, &mut Transform)>,
 ) {
     let dt = time.delta_secs().min(0.05);
     if dt <= 0.0 {
         return;
     }
+    stats.tick(dt);
     for (mut player, mut transform) in &mut players {
+        player.swing = (player.swing - dt).max(0.0);
         let rotation = Quat::from_rotation_y(player.yaw);
         transform.rotation = rotation;
         // Wait for the chunk under the player to exist before simulating.
@@ -319,21 +384,70 @@ fn move_player(
         let wish3 = right * input.move_axis.x + forward * input.move_axis.y;
         let wish = Vec2::new(wish3.x, wish3.z);
         let mut body = player.body;
-        let feet = physics::step_player(
+        let falling_speed = -body.velocity.y;
+        let tuning = Tuning {
+            speed: stats.speed_multiplier,
+            jump: stats.jump_multiplier,
+        };
+        let feet = physics::step_player_tuned(
             &mut body,
             transform.translation,
             wish,
             input.jump,
             dt,
+            tuning,
             |p| world.is_solid(p),
         );
+        if body.on_ground && !player.body.on_ground {
+            let amount = PlayerStats::fall_damage(falling_speed);
+            if amount > 0.0 {
+                damage.send(DamagePlayer {
+                    amount,
+                    reason: "fell from a high place".into(),
+                });
+            }
+        }
+        player.walk_speed = Vec2::new(body.velocity.x, body.velocity.z).length();
         player.body = body;
         transform.translation = feet;
         if feet.y < -32.0 {
-            transform.translation =
-                spawn_point(&world, feet.x.floor() as i32, feet.z.floor() as i32);
+            damage.send(DamagePlayer {
+                amount: 1000.0,
+                reason: "fell out of the world".into(),
+            });
+        }
+    }
+}
+
+fn apply_damage_and_teleports(
+    mut damage: EventReader<DamagePlayer>,
+    mut teleports: EventReader<TeleportPlayer>,
+    mut stats: ResMut<PlayerStats>,
+    mut hud: ResMut<HudMessages>,
+    world: Res<VoxelWorld>,
+    mut players: Query<(&mut Player, &mut Transform)>,
+) {
+    let Ok((mut player, mut transform)) = players.get_single_mut() else {
+        damage.clear();
+        teleports.clear();
+        return;
+    };
+    for tp in teleports.read() {
+        transform.translation = tp.0;
+        player.body = Body::default();
+    }
+    for hit in damage.read() {
+        if stats.damage(hit.amount) {
+            hud.push(format!("You died: {}", hit.reason));
+            stats.respawn();
+            transform.translation = spawn_point(&world, 0, 0);
             player.body = Body::default();
         }
+    }
+    // The void is fatal even in creative mode: just put the player back.
+    if transform.translation.y < -64.0 {
+        transform.translation = spawn_point(&world, 0, 0);
+        player.body = Body::default();
     }
 }
 
@@ -345,18 +459,21 @@ fn eye_ray(player: &Player, transform: &Transform) -> (Vec3, Vec3) {
 
 fn interact_with_blocks(
     input: Res<PlayerInput>,
+    stats: Res<PlayerStats>,
     mut world: ResMut<VoxelWorld>,
     mut inventory: ResMut<Inventory>,
     mut edits: EventWriter<BlockEdited>,
-    players: Query<(&Player, &Transform)>,
+    mut players: Query<(&mut Player, &Transform)>,
 ) {
     if !input.break_block && !input.place_block {
         return;
     }
-    let Ok((player, transform)) = players.get_single() else {
+    let Ok((mut player, transform)) = players.get_single_mut() else {
         return;
     };
-    let (origin, dir) = eye_ray(player, transform);
+    player.swing = SWING_SECS;
+    let creative = stats.mode == GameMode::Creative;
+    let (origin, dir) = eye_ray(&player, transform);
     let Some(hit) = raycast(
         origin,
         dir,
@@ -372,12 +489,15 @@ fn interact_with_blocks(
             edits.send(BlockEdited {
                 pos: hit.block_pos,
                 block: BlockId::Air,
-                local: true,
+                previous: hit.block,
+                cause: EditCause::Player,
+                player: 0,
             });
-            let needs_pickaxe = matches!(hit.block, BlockId::Stone | BlockId::Cobblestone);
-            if let Some(drop) = hit.block.drop() {
-                if !needs_pickaxe || inventory.has_pickaxe() {
-                    inventory.add(drop, 1);
+            if !creative {
+                if let Some(drop) = hit.block.drop() {
+                    if !hit.block.requires_pickaxe() || inventory.has_pickaxe() {
+                        inventory.add(drop, 1);
+                    }
                 }
             }
         }
@@ -386,18 +506,23 @@ fn interact_with_blocks(
             return;
         };
         let target = hit.place_pos();
+        let previous = world.get_block(target);
         let player_box = Aabb::player(transform.translation);
-        if !world.get_block(target).is_replaceable()
+        if !previous.is_replaceable()
             || (block.is_solid() && player_box.intersects(&Aabb::of_block(target)))
         {
             return;
         }
         if world.set_block(target, block) {
-            inventory.take_selected();
+            if !creative {
+                inventory.take_selected();
+            }
             edits.send(BlockEdited {
                 pos: target,
                 block,
-                local: true,
+                previous,
+                cause: EditCause::Player,
+                player: 0,
             });
         }
     }
@@ -433,8 +558,9 @@ fn update_selection_box(
 #[allow(clippy::type_complexity)]
 fn update_camera_view(
     players: Query<&Player>,
+    inventory: Res<Inventory>,
     mut cameras: Query<&mut Transform, (With<PlayerCamera>, Without<PlayerModel>)>,
-    mut models: Query<&mut Visibility, With<LocalModel>>,
+    mut models: Query<(&mut Visibility, &mut ModelAnimation), With<LocalModel>>,
 ) {
     let Ok(player) = players.get_single() else {
         return;
@@ -449,7 +575,10 @@ fn update_camera_view(
             eye
         };
     }
-    for mut vis in &mut models {
+    for (mut vis, mut anim) in &mut models {
+        anim.walk_speed = player.walk_speed;
+        anim.swinging = player.swing > 0.0;
+        anim.held = inventory.selected_stack().map(|s| s.item);
         *vis = if player.third_person {
             Visibility::Inherited
         } else {

@@ -1,46 +1,146 @@
-//! Versioned binary wire format for UDP packets.
+//! Game packets, serialised with `serde` + `bincode`.
 //!
-//! Layout: `b"RCFT"` magic, protocol version byte, packet tag byte, payload.
-//! All integers are little-endian.
+//! Packets never go on the wire directly: [`super::transport`] wraps them in
+//! frames that add reliability (acks/resends), de-duplication and
+//! fragmentation into MTU-safe datagrams, behind a `b"RCFT"` magic and
+//! protocol version byte.
 
+use crate::entities::MobSnapshot;
+use crate::mods::pack::ModPackage;
+use crate::player::GameMode;
+use crate::ui::inventory::Item;
 use crate::world::BlockId;
+use bincode::Options;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const MAGIC: [u8; 4] = *b"RCFT";
-pub const PROTOCOL_VERSION: u8 = 1;
-pub const DEFAULT_PORT: u16 = 25570;
-pub const MAX_NAME_LEN: usize = 32;
+pub const PROTOCOL_VERSION: u8 = 2;
+/// LAN discovery and game port.
+pub const DEFAULT_PORT: u16 = 19132;
+pub const MAX_NAME_LEN: usize = 24;
+pub const MAX_CHAT_LEN: usize = 200;
 /// Raw RGBA bytes of a 64×64 skin.
 pub const SKIN_BYTES: usize = 64 * 64 * 4;
+/// Largest packet accepted after reassembly (mod content can be large).
+pub const MAX_PACKET_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
+/// What a host advertises to LAN browsers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub name: String,
+    pub motd: String,
+    pub players: u16,
+    pub max_players: u16,
+    pub port: u16,
+    pub mods: Vec<String>,
+    pub protocol: u8,
+}
+
+/// Per-tick state of a player, including what drives their animation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlayerSnapshot {
+    pub player_id: u32,
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub walk_speed: f32,
+    pub swinging: bool,
+    pub held: Option<Item>,
+}
+
+/// Everything a joining player needs besides terrain (which is generated
+/// from the seed): the host's enabled mods, packs and textures.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorldContent {
+    pub packages: Vec<ModPackage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Packet {
-    /// Client → host: request to join (also used for LAN discovery).
+    /// LAN browser → broadcast: "who is hosting?"
+    Discover {
+        protocol: u8,
+    },
+    /// Host → browser.
+    ServerInfo(ServerInfo),
+    /// Client → host: join request with the player's skin (may be empty).
     Hello {
         name: String,
+        protocol: u8,
+        skin: Vec<u8>,
     },
-    /// Host → client: accepted, with the assigned id and world seed.
+    /// Host → client: accepted.
     Welcome {
         player_id: u32,
         seed: u32,
+        time_of_day: f32,
+        game_mode: GameMode,
+        spawn: [f32; 3],
+        content: WorldContent,
     },
-    PlayerState {
+    Reject {
+        reason: String,
+    },
+    /// Client → host: content installed, send me the world.
+    Ready,
+    PlayerJoined {
         player_id: u32,
-        position: [f32; 3],
-        yaw: f32,
-        pitch: f32,
+        name: String,
+        skin: Vec<u8>,
     },
+    PlayerLeft {
+        player_id: u32,
+    },
+    PlayerState(PlayerSnapshot),
     BlockChange {
         pos: [i32; 3],
         block: BlockId,
     },
-    Skin {
-        player_id: u32,
-        rgba: Vec<u8>,
+    /// Chunk deltas: every edit made so far, sent to new players.
+    BlockBatch {
+        changes: Vec<([i32; 3], BlockId)>,
     },
-    Leave {
-        player_id: u32,
+    Mobs {
+        mobs: Vec<MobSnapshot>,
     },
+    /// Client → host: a chat line or `/command`.
+    Chat {
+        text: String,
+    },
+    /// Host → clients: a chat line to display (`from: None` = system).
+    ChatMessage {
+        from: Option<String>,
+        text: String,
+    },
+    Teleport {
+        position: [f32; 3],
+    },
+    GiveItem {
+        item: Item,
+        count: u32,
+    },
+    SetGameMode {
+        mode: GameMode,
+    },
+    TimeSync {
+        time_of_day: f32,
+    },
+    Hud {
+        text: String,
+    },
+    /// Mod changes to a player's movement/health.
+    ModifyPlayer {
+        speed: Option<f32>,
+        jump: Option<f32>,
+        health: Option<f32>,
+        velocity: [Option<f32>; 3],
+    },
+    Damage {
+        amount: f32,
+        reason: String,
+    },
+    Leave,
     KeepAlive,
 }
 
@@ -49,190 +149,63 @@ pub enum ProtocolError {
     TooShort,
     BadMagic,
     UnsupportedVersion(u8),
-    UnknownTag(u8),
-    InvalidBlock(u8),
-    InvalidString,
-    InvalidSkinSize(usize),
-    TrailingBytes,
+    Malformed(String),
+    BadFragment,
 }
 
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ProtocolError::TooShort => write!(f, "packet truncated"),
-            ProtocolError::BadMagic => write!(f, "not a RustCraft packet"),
+            ProtocolError::TooShort => write!(f, "datagram truncated"),
+            ProtocolError::BadMagic => write!(f, "not a RustCraft datagram"),
             ProtocolError::UnsupportedVersion(v) => write!(f, "unsupported protocol version {v}"),
-            ProtocolError::UnknownTag(t) => write!(f, "unknown packet tag {t}"),
-            ProtocolError::InvalidBlock(b) => write!(f, "invalid block id {b}"),
-            ProtocolError::InvalidString => write!(f, "invalid UTF-8 string"),
-            ProtocolError::InvalidSkinSize(n) => write!(f, "skin payload of {n} bytes"),
-            ProtocolError::TrailingBytes => write!(f, "unexpected trailing bytes"),
+            ProtocolError::Malformed(e) => write!(f, "malformed data: {e}"),
+            ProtocolError::BadFragment => write!(f, "invalid fragment"),
         }
     }
 }
 
 impl std::error::Error for ProtocolError {}
 
-mod tag {
-    pub const HELLO: u8 = 1;
-    pub const WELCOME: u8 = 2;
-    pub const PLAYER_STATE: u8 = 3;
-    pub const BLOCK_CHANGE: u8 = 4;
-    pub const SKIN: u8 = 5;
-    pub const LEAVE: u8 = 6;
-    pub const KEEP_ALIVE: u8 = 7;
-}
-
-struct Reader<'a> {
-    data: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ProtocolError> {
-        if self.data.len() < n {
-            return Err(ProtocolError::TooShort);
-        }
-        let (head, rest) = self.data.split_at(n);
-        self.data = rest;
-        Ok(head)
-    }
-    fn u8(&mut self) -> Result<u8, ProtocolError> {
-        Ok(self.take(1)?[0])
-    }
-    fn u16(&mut self) -> Result<u16, ProtocolError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Result<u32, ProtocolError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn i32(&mut self) -> Result<i32, ProtocolError> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn f32(&mut self) -> Result<f32, ProtocolError> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
+pub(crate) fn codec() -> impl Options {
+    bincode::DefaultOptions::new().with_limit(MAX_PACKET_BYTES)
 }
 
 impl Packet {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
-        out.extend_from_slice(&MAGIC);
-        out.push(PROTOCOL_VERSION);
-        match self {
-            Packet::Hello { name } => {
-                out.push(tag::HELLO);
-                let name = truncate_utf8(name, MAX_NAME_LEN);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
-            }
-            Packet::Welcome { player_id, seed } => {
-                out.push(tag::WELCOME);
-                out.extend_from_slice(&player_id.to_le_bytes());
-                out.extend_from_slice(&seed.to_le_bytes());
-            }
-            Packet::PlayerState {
-                player_id,
-                position,
-                yaw,
-                pitch,
-            } => {
-                out.push(tag::PLAYER_STATE);
-                out.extend_from_slice(&player_id.to_le_bytes());
-                for v in position.iter().chain([yaw, pitch]) {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            Packet::BlockChange { pos, block } => {
-                out.push(tag::BLOCK_CHANGE);
-                for v in pos {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                out.push(block.as_u8());
-            }
-            Packet::Skin { player_id, rgba } => {
-                out.push(tag::SKIN);
-                out.extend_from_slice(&player_id.to_le_bytes());
-                out.extend_from_slice(&(rgba.len() as u16).to_le_bytes());
-                out.extend_from_slice(rgba);
-            }
-            Packet::Leave { player_id } => {
-                out.push(tag::LEAVE);
-                out.extend_from_slice(&player_id.to_le_bytes());
-            }
-            Packet::KeepAlive => out.push(tag::KEEP_ALIVE),
-        }
-        out
+        codec().serialize(self).expect("packets always serialise")
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Packet, ProtocolError> {
-        let mut r = Reader { data: bytes };
-        if r.take(4)? != MAGIC {
-            return Err(ProtocolError::BadMagic);
-        }
-        let version = r.u8()?;
-        if version != PROTOCOL_VERSION {
-            return Err(ProtocolError::UnsupportedVersion(version));
-        }
-        let packet = match r.u8()? {
-            tag::HELLO => {
-                let len = r.u8()? as usize;
-                if len > MAX_NAME_LEN {
-                    return Err(ProtocolError::InvalidString);
-                }
-                let name = std::str::from_utf8(r.take(len)?)
-                    .map_err(|_| ProtocolError::InvalidString)?
-                    .to_owned();
-                Packet::Hello { name }
-            }
-            tag::WELCOME => Packet::Welcome {
-                player_id: r.u32()?,
-                seed: r.u32()?,
-            },
-            tag::PLAYER_STATE => Packet::PlayerState {
-                player_id: r.u32()?,
-                position: [r.f32()?, r.f32()?, r.f32()?],
-                yaw: r.f32()?,
-                pitch: r.f32()?,
-            },
-            tag::BLOCK_CHANGE => {
-                let pos = [r.i32()?, r.i32()?, r.i32()?];
-                let raw = r.u8()?;
-                let block = BlockId::from_u8(raw).ok_or(ProtocolError::InvalidBlock(raw))?;
-                Packet::BlockChange { pos, block }
-            }
-            tag::SKIN => {
-                let player_id = r.u32()?;
-                let len = r.u16()? as usize;
-                if len != SKIN_BYTES {
-                    return Err(ProtocolError::InvalidSkinSize(len));
-                }
-                Packet::Skin {
-                    player_id,
-                    rgba: r.take(len)?.to_vec(),
-                }
-            }
-            tag::LEAVE => Packet::Leave {
-                player_id: r.u32()?,
-            },
-            tag::KEEP_ALIVE => Packet::KeepAlive,
-            other => return Err(ProtocolError::UnknownTag(other)),
-        };
-        if !r.data.is_empty() {
-            return Err(ProtocolError::TrailingBytes);
-        }
-        Ok(packet)
+        codec()
+            .deserialize(bytes)
+            .map_err(|e| ProtocolError::Malformed(e.to_string()))
+    }
+
+    /// Whether the packet must arrive (resent until acknowledged).
+    /// Positions, mobs and discovery are superseded by the next update.
+    pub fn is_reliable(&self) -> bool {
+        !matches!(
+            self,
+            Packet::PlayerState(_)
+                | Packet::Mobs { .. }
+                | Packet::Discover { .. }
+                | Packet::ServerInfo(_)
+                | Packet::KeepAlive
+        )
     }
 }
 
-fn truncate_utf8(s: &str, max: usize) -> &str {
+/// Truncates text to `max` bytes on a character boundary.
+pub fn truncate_utf8(s: &str, max: usize) -> String {
     if s.len() <= max {
-        return s;
+        return s.to_string();
     }
     let mut end = max;
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s[..end].to_string()
 }
 
 #[cfg(test)]
@@ -240,101 +213,100 @@ mod tests {
     use super::*;
 
     fn roundtrip(p: Packet) {
-        let bytes = p.encode();
-        assert_eq!(Packet::decode(&bytes), Ok(p));
+        assert_eq!(Packet::decode(&p.encode()), Ok(p));
     }
 
     #[test]
-    fn all_packets_roundtrip() {
+    fn packets_roundtrip() {
+        roundtrip(Packet::Discover {
+            protocol: PROTOCOL_VERSION,
+        });
+        roundtrip(Packet::ServerInfo(ServerInfo {
+            name: "Alex's world".into(),
+            motd: "hi".into(),
+            players: 2,
+            max_players: 8,
+            port: DEFAULT_PORT,
+            mods: vec!["lucky_block".into()],
+            protocol: PROTOCOL_VERSION,
+        }));
         roundtrip(Packet::Hello {
             name: "Steve".into(),
+            protocol: 2,
+            skin: vec![7; SKIN_BYTES],
         });
         roundtrip(Packet::Welcome {
-            player_id: 7,
-            seed: 0xDEAD_BEEF,
-        });
-        roundtrip(Packet::PlayerState {
             player_id: 3,
-            position: [1.5, 70.25, -9.0],
-            yaw: 1.2,
-            pitch: -0.4,
+            seed: 99,
+            time_of_day: 0.3,
+            game_mode: GameMode::Creative,
+            spawn: [0.5, 70.0, 0.5],
+            content: WorldContent {
+                packages: vec![ModPackage {
+                    name: "m".into(),
+                    scripts: vec![("main.lua".into(), "print(1)".into())],
+                    ..Default::default()
+                }],
+            },
         });
-        roundtrip(Packet::BlockChange {
-            pos: [-5, 64, 1000],
-            block: BlockId::Glass,
-        });
-        roundtrip(Packet::Skin {
-            player_id: 2,
-            rgba: vec![128; SKIN_BYTES],
-        });
-        roundtrip(Packet::Leave { player_id: 9 });
-        roundtrip(Packet::KeepAlive);
-    }
-
-    #[test]
-    fn skin_fits_in_one_datagram() {
-        let bytes = Packet::Skin {
+        roundtrip(Packet::PlayerState(PlayerSnapshot {
             player_id: 1,
-            rgba: vec![0; SKIN_BYTES],
-        }
-        .encode();
-        assert!(bytes.len() < 65_507);
+            position: [1.0, 2.0, 3.0],
+            yaw: 0.5,
+            pitch: -0.2,
+            walk_speed: 4.0,
+            swinging: true,
+            held: Some(Item::Block(BlockId::Planks)),
+        }));
+        roundtrip(Packet::BlockBatch {
+            changes: vec![([1, 2, 3], BlockId::Glass), ([-4, 5, 6], BlockId(70))],
+        });
+        roundtrip(Packet::Mobs {
+            mobs: vec![MobSnapshot {
+                id: 1,
+                kind: "pig".into(),
+                position: [0.0; 3],
+                yaw: 1.0,
+            }],
+        });
+        roundtrip(Packet::ModifyPlayer {
+            speed: Some(2.0),
+            jump: None,
+            health: Some(10.0),
+            velocity: [None, Some(9.0), None],
+        });
+        roundtrip(Packet::GiveItem {
+            item: Item::StonePickaxe,
+            count: 1,
+        });
+        roundtrip(Packet::Leave);
     }
 
     #[test]
-    fn long_names_are_truncated_on_char_boundary() {
-        let name = "é".repeat(40);
-        let bytes = Packet::Hello { name }.encode();
-        match Packet::decode(&bytes).unwrap() {
-            Packet::Hello { name } => {
-                assert!(name.len() <= MAX_NAME_LEN);
-                assert!(name.chars().all(|c| c == 'é'));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_garbage() {
-        assert_eq!(Packet::decode(b"RC"), Err(ProtocolError::TooShort));
-        assert_eq!(
-            Packet::decode(b"XXXX\x01\x07"),
-            Err(ProtocolError::BadMagic)
-        );
-        assert_eq!(
-            Packet::decode(b"RCFT\x09\x07"),
-            Err(ProtocolError::UnsupportedVersion(9))
-        );
-        assert_eq!(
-            Packet::decode(b"RCFT\x01\xff"),
-            Err(ProtocolError::UnknownTag(255))
-        );
-        let mut bad_block = Packet::BlockChange {
+    fn reliability_classes() {
+        assert!(!Packet::PlayerState(PlayerSnapshot::default()).is_reliable());
+        assert!(!Packet::Mobs { mobs: vec![] }.is_reliable());
+        assert!(Packet::BlockChange {
             pos: [0; 3],
-            block: BlockId::Dirt,
+            block: BlockId::Air
         }
-        .encode();
-        *bad_block.last_mut().unwrap() = 250;
-        assert_eq!(
-            Packet::decode(&bad_block),
-            Err(ProtocolError::InvalidBlock(250))
-        );
-        let mut trailing = Packet::KeepAlive.encode();
-        trailing.push(0);
-        assert_eq!(Packet::decode(&trailing), Err(ProtocolError::TrailingBytes));
-        let mut truncated = Packet::Welcome {
-            player_id: 1,
-            seed: 2,
-        }
-        .encode();
-        truncated.pop();
-        assert_eq!(Packet::decode(&truncated), Err(ProtocolError::TooShort));
-        let mut short_skin = MAGIC.to_vec();
-        short_skin.extend_from_slice(&[PROTOCOL_VERSION, 5, 1, 0, 0, 0, 10, 0]);
-        short_skin.extend_from_slice(&[0; 10]);
-        assert_eq!(
-            Packet::decode(&short_skin),
-            Err(ProtocolError::InvalidSkinSize(10))
-        );
+        .is_reliable());
+        assert!(Packet::Chat { text: "hi".into() }.is_reliable());
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        assert!(Packet::decode(&[0xFF, 0xFF, 0xFF]).is_err());
+        assert!(Packet::decode(&[]).is_err());
+        let mut bytes = Packet::KeepAlive.encode();
+        bytes.push(1);
+        assert!(Packet::decode(&bytes).is_err(), "trailing bytes");
+    }
+
+    #[test]
+    fn utf8_truncation() {
+        let s = "é".repeat(30);
+        let t = truncate_utf8(&s, MAX_NAME_LEN);
+        assert!(t.len() <= MAX_NAME_LEN && t.chars().all(|c| c == 'é'));
     }
 }

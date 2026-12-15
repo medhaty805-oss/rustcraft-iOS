@@ -170,6 +170,17 @@ impl VoxelWorld {
         Some(greedy_mesh(chunk, |local| self.get_block(origin + local)))
     }
 
+    /// Queues every loaded chunk for re-meshing (after block definitions change).
+    pub fn mark_all_dirty(&mut self) {
+        let all: Vec<ChunkPos> = self.chunks.keys().copied().collect();
+        self.dirty.extend(all);
+    }
+
+    /// Every recorded edit, for sending to players who join later.
+    pub fn edits(&self) -> impl Iterator<Item = (IVec3, BlockId)> + '_ {
+        self.edits.iter().map(|(p, b)| (*p, *b))
+    }
+
     fn take_dirty(&mut self, max: usize) -> Vec<ChunkPos> {
         let picked: Vec<ChunkPos> = self.dirty.iter().take(max).copied().collect();
         for p in &picked {
@@ -208,13 +219,34 @@ pub struct ChunkAnchor;
 #[derive(Component)]
 pub struct Sun;
 
-/// Emitted whenever a block changes. `local` is true for edits made on this
-/// device (which the network layer then broadcasts).
+/// Who changed a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditCause {
+    /// A player on this device (or, on the host, a remote player whose edit
+    /// was just received: see `player`).
+    Player,
+    /// A Lua mod action.
+    Mod,
+    /// A change received from the host that is already authoritative.
+    Network,
+}
+
+/// Emitted whenever a block changes.
 #[derive(Event, Clone, Copy, Debug, PartialEq)]
 pub struct BlockEdited {
     pub pos: IVec3,
     pub block: BlockId,
-    pub local: bool,
+    pub previous: BlockId,
+    pub cause: EditCause,
+    /// Player responsible (0 = this device's player / the host).
+    pub player: u32,
+}
+
+impl BlockEdited {
+    /// Whether this device should broadcast the edit to other players.
+    pub fn should_broadcast(&self) -> bool {
+        self.cause != EditCause::Network
+    }
 }
 
 #[derive(Resource)]
@@ -222,6 +254,11 @@ pub struct ChunkMaterials {
     pub opaque: Handle<StandardMaterial>,
     pub translucent: Handle<StandardMaterial>,
 }
+
+/// Materials of blocks rendered with their own texture or light, filled in by
+/// the mod loader. Chunks are re-meshed whenever this changes.
+#[derive(Resource, Default)]
+pub struct BlockMaterials(pub HashMap<BlockId, Handle<StandardMaterial>>);
 
 #[derive(Resource, Deref, DerefMut, Default)]
 pub struct WorldClock(pub DayNightCycle);
@@ -238,6 +275,7 @@ impl Plugin for WorldPlugin {
         app.insert_resource(VoxelWorld::new(settings.seed))
             .insert_resource(settings)
             .init_resource::<WorldClock>()
+            .init_resource::<BlockMaterials>()
             .insert_resource(ClearColor(Color::srgb(0.5, 0.74, 0.98)))
             .add_event::<BlockEdited>()
             .add_systems(Startup, setup_world)
@@ -370,11 +408,15 @@ fn remesh_dirty_chunks(
     mut world: ResMut<VoxelWorld>,
     mut meshes: ResMut<Assets<Mesh>>,
     materials: Option<Res<ChunkMaterials>>,
+    block_materials: Res<BlockMaterials>,
     settings: Res<WorldSettings>,
 ) {
     let Some(materials) = materials else {
         return;
     };
+    if block_materials.is_changed() && !block_materials.is_added() {
+        world.mark_all_dirty();
+    }
     for pos in world.take_dirty(settings.chunks_meshed_per_frame) {
         let Some(chunk_meshes) = world.mesh_chunk(pos) else {
             continue;
@@ -388,10 +430,19 @@ fn remesh_dirty_chunks(
         }
         let origin = pos.origin().as_vec3();
         let mut entities = Vec::new();
-        for (data, material) in [
+        let mut parts = vec![
             (&chunk_meshes.opaque, &materials.opaque),
             (&chunk_meshes.translucent, &materials.translucent),
-        ] {
+        ];
+        for (block, data) in &chunk_meshes.per_block {
+            let fallback = if block.is_translucent() {
+                &materials.translucent
+            } else {
+                &materials.opaque
+            };
+            parts.push((data, block_materials.0.get(block).unwrap_or(fallback)));
+        }
+        for (data, material) in parts {
             if data.is_empty() {
                 continue;
             }

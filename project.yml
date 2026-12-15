@@ -35,6 +35,7 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lrustcraft"
+        CLANG_ENABLE_OBJC_ARC: YES
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
@@ -46,6 +47,7 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: GameController.framework
       - sdk: Security.framework
+      - sdk: UniformTypeIdentifiers.framework
       - sdk: libc++.tbd
 schemes:
   RustCraft:

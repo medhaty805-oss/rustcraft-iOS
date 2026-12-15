@@ -1,13 +1,14 @@
 //! Items, stacks and the player inventory.
 
-use crate::world::BlockId;
+use crate::world::block::{self, BlockId};
 use bevy::prelude::Resource;
+use serde::{Deserialize, Serialize};
 
 pub const INVENTORY_SLOTS: usize = 36;
 pub const HOTBAR_SLOTS: usize = 9;
 pub const MAX_STACK: u32 = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Item {
     Block(BlockId),
     Stick,
@@ -35,12 +36,37 @@ impl Item {
         matches!(self, Item::WoodenPickaxe | Item::StonePickaxe)
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> String {
         match self {
             Item::Block(b) => b.name(),
-            Item::Stick => "Stick",
-            Item::WoodenPickaxe => "Wooden Pickaxe",
-            Item::StonePickaxe => "Stone Pickaxe",
+            Item::Stick => "Stick".into(),
+            Item::WoodenPickaxe => "Wooden Pickaxe".into(),
+            Item::StonePickaxe => "Stone Pickaxe".into(),
+        }
+    }
+
+    /// Stable identifier used by commands, JSON packs and Lua (`"planks"`,
+    /// `"stick"`, `"lucky_block"`).
+    pub fn key(self) -> String {
+        match self {
+            Item::Block(b) => b.key(),
+            Item::Stick => "stick".into(),
+            Item::WoodenPickaxe => "wooden_pickaxe".into(),
+            Item::StonePickaxe => "stone_pickaxe".into(),
+        }
+    }
+
+    /// Parses an item key; accepts an optional `minecraft:`-style namespace.
+    pub fn from_key(key: &str) -> Option<Item> {
+        let key = key.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "stick" => Some(Item::Stick),
+            "wooden_pickaxe" => Some(Item::WoodenPickaxe),
+            "stone_pickaxe" => Some(Item::StonePickaxe),
+            _ => block::by_key(&key)
+                .or_else(|| key.rsplit(':').next().and_then(block::by_key))
+                .filter(|b| *b != BlockId::Air)
+                .map(Item::Block),
         }
     }
 
@@ -73,7 +99,7 @@ impl From<BlockId> for Item {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStack {
     pub item: Item,
     pub count: u32,
@@ -290,5 +316,18 @@ mod tests {
         assert_eq!(Item::Stick.placeable(), None);
         assert_eq!(Item::Block(BlockId::Planks).short_name(), "Pla");
         assert_eq!(Item::from(BlockId::Dirt), Item::Block(BlockId::Dirt));
+        for item in [
+            Item::Stick,
+            Item::StonePickaxe,
+            Item::Block(BlockId::CraftingTable),
+        ] {
+            assert_eq!(Item::from_key(&item.key()), Some(item));
+        }
+        assert_eq!(
+            Item::from_key("minecraft:planks"),
+            Some(Item::Block(BlockId::Planks))
+        );
+        assert_eq!(Item::from_key("air"), None);
+        assert_eq!(Item::from_key("nope"), None);
     }
 }

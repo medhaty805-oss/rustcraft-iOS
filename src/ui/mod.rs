@@ -1,20 +1,64 @@
-//! HUD: hotbar, crosshair, status line, touch buttons and the crafting panel.
+//! HUD: hotbar, crosshair, status line, touch buttons, HUD messages and the
+//! crafting/smelting panel, plus the menus ([`menu`]), chat overlay
+//! ([`chat`]) and text input ([`keyboard`]).
 
+pub mod chat;
 pub mod crafting;
 pub mod inventory;
+pub mod keyboard;
+pub mod menu;
 
-use crate::net::{NetCommand, NetStatus};
-use crate::player::{Player, PlayerInput, TouchState, UiTouchBlockers};
+use crate::net::NetStatus;
+use crate::player::{Player, PlayerInput, PlayerStats, TouchState, UiTouchBlockers};
 use crate::skins::PlayerSkin;
 use crate::world::{BlockId, VoxelWorld, WorldClock};
 use bevy::prelude::*;
-use crafting::{can_craft, craft, RecipeBook};
+use crafting::{can_craft, can_smelt, craft, smelt, RecipeBook};
 use inventory::{Inventory, HOTBAR_SLOTS};
+use keyboard::{FieldId, TextFields};
+use menu::{MenuState, Screen};
 
 const SLOT_SIZE: f32 = 52.0;
-const BUTTON_BG: Color = Color::srgba(0.1, 0.1, 0.12, 0.65);
-const BUTTON_PRESSED: Color = Color::srgba(0.35, 0.35, 0.4, 0.85);
-const TEXT_COLOR: Color = Color::srgb(0.95, 0.95, 0.95);
+pub(crate) const BUTTON_BG: Color = Color::srgba(0.1, 0.1, 0.12, 0.65);
+pub(crate) const BUTTON_PRESSED: Color = Color::srgba(0.35, 0.35, 0.4, 0.85);
+pub(crate) const TEXT_COLOR: Color = Color::srgb(0.95, 0.95, 0.95);
+const HUD_MESSAGE_SECS: f32 = 4.0;
+const MAX_HUD_MESSAGES: usize = 4;
+
+/// Short messages shown at the top of the screen (from mods, the game and
+/// the network), each for a few seconds.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct HudMessages {
+    pub messages: Vec<(String, f32)>,
+}
+
+impl HudMessages {
+    pub fn push(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        info!("hud: {text}");
+        self.messages.push((text, HUD_MESSAGE_SECS));
+        let excess = self.messages.len().saturating_sub(MAX_HUD_MESSAGES);
+        self.messages.drain(..excess);
+    }
+
+    /// Ages messages; returns true if any expired.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let before = self.messages.len();
+        for (_, left) in &mut self.messages {
+            *left -= dt;
+        }
+        self.messages.retain(|(_, left)| *left > 0.0);
+        before != self.messages.len()
+    }
+
+    pub fn text(&self) -> String {
+        self.messages
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
 
 /// Marks UI nodes whose screen area should not start gameplay touches.
 #[derive(Component)]
@@ -30,8 +74,13 @@ struct HotbarLabel(usize);
 struct StatusText;
 #[derive(Component)]
 struct CraftPanel;
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+enum CraftButton {
+    Craft(usize),
+    Smelt(usize),
+}
 #[derive(Component)]
-struct CraftButton(usize);
+struct HudText;
 #[derive(Component)]
 struct JoystickBase;
 #[derive(Component)]
@@ -41,8 +90,8 @@ struct JoystickKnob;
 enum HudButton {
     View,
     Craft,
-    Host,
-    Join,
+    Chat,
+    Menu,
 }
 
 impl HudButton {
@@ -50,8 +99,8 @@ impl HudButton {
         match self {
             HudButton::View => "View",
             HudButton::Craft => "Craft",
-            HudButton::Host => "Host",
-            HudButton::Join => "Join",
+            HudButton::Chat => "Chat",
+            HudButton::Menu => "Menu",
         }
     }
 }
@@ -61,7 +110,8 @@ pub struct UiState {
     pub craft_open: bool,
 }
 
-#[derive(Resource, Default, Deref)]
+/// The active recipe book (built-in recipes plus those added by mods).
+#[derive(Resource, Default, Deref, DerefMut)]
 pub struct Recipes(pub RecipeBook);
 
 pub struct UiPlugin;
@@ -71,6 +121,8 @@ impl Plugin for UiPlugin {
         app.init_resource::<Inventory>()
             .init_resource::<UiState>()
             .init_resource::<Recipes>()
+            .init_resource::<HudMessages>()
+            .add_plugins((keyboard::KeyboardPlugin, menu::MenuPlugin, chat::ChatPlugin))
             .add_systems(Startup, build_hud)
             .add_systems(
                 Update,
@@ -86,10 +138,13 @@ impl Plugin for UiPlugin {
                 Update,
                 (
                     refresh_hotbar,
+                    rebuild_craft_panel,
                     refresh_craft_panel,
                     refresh_status,
+                    refresh_hud_messages,
                     refresh_joystick,
                 )
+                    .chain()
                     .after(crate::player::PlayerSet::Simulate),
             );
     }
@@ -99,7 +154,7 @@ fn srgba(c: [f32; 4]) -> Color {
     Color::srgba(c[0], c[1], c[2], c[3])
 }
 
-fn text(value: impl Into<String>, size: f32) -> (Text, TextFont, TextColor) {
+pub(crate) fn text(value: impl Into<String>, size: f32) -> (Text, TextFont, TextColor) {
     (
         Text::new(value),
         TextFont {
@@ -110,7 +165,7 @@ fn text(value: impl Into<String>, size: f32) -> (Text, TextFont, TextColor) {
     )
 }
 
-fn build_hud(mut commands: Commands, recipes: Res<Recipes>) {
+fn build_hud(mut commands: Commands) {
     // Crosshair.
     commands
         .spawn(Node {
@@ -138,6 +193,28 @@ fn build_hud(mut commands: Commands, recipes: Res<Recipes>) {
         },
     ));
 
+    // HUD messages (top centre).
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(64.0),
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            ..default()
+        })
+        .with_children(|p| {
+            p.spawn((
+                HudText,
+                text("", 18.0),
+                TextLayout::new_with_justify(JustifyText::Center),
+                Node {
+                    padding: UiRect::all(Val::Px(6.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+            ));
+        });
+
     // Top-right buttons.
     commands
         .spawn(Node {
@@ -151,8 +228,8 @@ fn build_hud(mut commands: Commands, recipes: Res<Recipes>) {
             for button in [
                 HudButton::View,
                 HudButton::Craft,
-                HudButton::Host,
-                HudButton::Join,
+                HudButton::Chat,
+                HudButton::Menu,
             ] {
                 row.spawn((
                     button,
@@ -172,46 +249,24 @@ fn build_hud(mut commands: Commands, recipes: Res<Recipes>) {
         });
 
     // Crafting panel.
-    commands
-        .spawn((
-            CraftPanel,
-            BlocksTouch,
-            Node {
-                position_type: PositionType::Absolute,
-                right: Val::Px(12.0),
-                top: Val::Px(60.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                padding: UiRect::all(Val::Px(8.0)),
-                display: Display::None,
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
-            BorderRadius::all(Val::Px(8.0)),
-        ))
-        .with_children(|panel| {
-            for (i, recipe) in recipes.recipes.iter().enumerate() {
-                let label = if recipe.needs_table() {
-                    format!("{} (table)", recipe.describe())
-                } else {
-                    recipe.describe()
-                };
-                panel
-                    .spawn((
-                        CraftButton(i),
-                        Button,
-                        Node {
-                            padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)),
-                            ..default()
-                        },
-                        BackgroundColor(BUTTON_BG),
-                        BorderRadius::all(Val::Px(6.0)),
-                    ))
-                    .with_children(|b| {
-                        b.spawn(text(label, 14.0));
-                    });
-            }
-        });
+    commands.spawn((
+        CraftPanel,
+        BlocksTouch,
+        Node {
+            position_type: PositionType::Absolute,
+            right: Val::Px(12.0),
+            top: Val::Px(60.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
+            padding: UiRect::all(Val::Px(8.0)),
+            max_height: Val::Percent(75.0),
+            overflow: Overflow::clip(),
+            display: Display::None,
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+        BorderRadius::all(Val::Px(8.0)),
+    ));
 
     // Hotbar.
     commands
@@ -350,7 +405,8 @@ fn hotbar_buttons(
 fn hud_buttons(
     mut state: ResMut<UiState>,
     mut input: ResMut<PlayerInput>,
-    mut net: EventWriter<NetCommand>,
+    mut menu: ResMut<MenuState>,
+    mut fields: ResMut<TextFields>,
     mut buttons: Query<(&Interaction, &HudButton, &mut BackgroundColor), Changed<Interaction>>,
 ) {
     for (interaction, button, mut bg) in &mut buttons {
@@ -365,26 +421,27 @@ fn hud_buttons(
         match button {
             HudButton::View => input.toggle_view = true,
             HudButton::Craft => state.craft_open = !state.craft_open,
-            HudButton::Host => {
-                net.send(NetCommand::Host);
-            }
-            HudButton::Join => {
-                net.send(NetCommand::Join(None));
-            }
+            HudButton::Chat => fields.focus = Some(FieldId::Chat),
+            HudButton::Menu => menu.screen = Some(Screen::Pause),
         }
     }
 }
 
-/// Whether a crafting table is within reach of the player.
-fn near_table(world: &VoxelWorld, feet: Vec3) -> bool {
+/// Whether a block of the given kind is within 3 blocks of the player.
+fn near_block(world: &VoxelWorld, feet: Vec3, block: BlockId) -> bool {
     let center = feet.floor().as_ivec3();
     (-3..=3).any(|dy| {
-        (-3..=3).any(|dz| {
-            (-3..=3).any(|dx| {
-                world.get_block(center + IVec3::new(dx, dy, dz)) == BlockId::CraftingTable
-            })
-        })
+        (-3..=3)
+            .any(|dz| (-3..=3).any(|dx| world.get_block(center + IVec3::new(dx, dy, dz)) == block))
     })
+}
+
+fn near_table(world: &VoxelWorld, feet: Vec3) -> bool {
+    near_block(world, feet, BlockId::CraftingTable)
+}
+
+fn near_furnace(world: &VoxelWorld, feet: Vec3) -> bool {
+    near_block(world, feet, BlockId::Furnace)
 }
 
 fn craft_buttons(
@@ -394,15 +451,71 @@ fn craft_buttons(
     players: Query<&Transform, With<Player>>,
     buttons: Query<(&Interaction, &CraftButton), Changed<Interaction>>,
 ) {
-    let table = players
-        .get_single()
-        .is_ok_and(|t| near_table(&world, t.translation));
+    let feet = players.get_single().map(|t| t.translation).ok();
+    let table = feet.is_some_and(|f| near_table(&world, f));
+    let furnace = feet.is_some_and(|f| near_furnace(&world, f));
     for (interaction, button) in &buttons {
-        if *interaction == Interaction::Pressed {
-            if let Some(recipe) = recipes.recipes.get(button.0) {
-                craft(&mut inventory, recipe, table);
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match *button {
+            CraftButton::Craft(i) => {
+                if let Some(recipe) = recipes.recipes.get(i) {
+                    craft(&mut inventory, recipe, table);
+                }
+            }
+            CraftButton::Smelt(i) => {
+                if let Some(recipe) = recipes.smelting.get(i) {
+                    smelt(&mut inventory, recipe, furnace);
+                }
             }
         }
+    }
+}
+
+/// Rebuilds the craft panel's buttons whenever the recipe book changes
+/// (start-up, mod reloads, joining a server with modded recipes).
+fn rebuild_craft_panel(
+    mut commands: Commands,
+    recipes: Res<Recipes>,
+    panels: Query<Entity, With<CraftPanel>>,
+) {
+    if !recipes.is_changed() {
+        return;
+    }
+    for panel in &panels {
+        commands.entity(panel).despawn_descendants();
+        commands.entity(panel).with_children(|panel| {
+            let crafting = recipes.recipes.iter().enumerate().map(|(i, r)| {
+                let label = if r.needs_table() {
+                    format!("{} (table)", r.describe())
+                } else {
+                    r.describe()
+                };
+                (CraftButton::Craft(i), label)
+            });
+            let smelting = recipes
+                .smelting
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (CraftButton::Smelt(i), format!("{} (furnace)", r.describe())));
+            for (button, label) in crafting.chain(smelting) {
+                panel
+                    .spawn((
+                        button,
+                        Button,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
+                            ..default()
+                        },
+                        BackgroundColor(BUTTON_BG),
+                        BorderRadius::all(Val::Px(6.0)),
+                    ))
+                    .with_children(|b| {
+                        b.spawn(text(label, 14.0));
+                    });
+            }
+        });
     }
 }
 
@@ -456,14 +569,20 @@ fn refresh_craft_panel(
     if !state.craft_open {
         return;
     }
-    let table = players
-        .get_single()
-        .is_ok_and(|t| near_table(&world, t.translation));
+    let feet = players.get_single().map(|t| t.translation).ok();
+    let table = feet.is_some_and(|f| near_table(&world, f));
+    let furnace = feet.is_some_and(|f| near_furnace(&world, f));
     for (button, interaction, mut bg) in &mut buttons {
-        let ok = recipes
-            .recipes
-            .get(button.0)
-            .is_some_and(|r| can_craft(&inventory, r, table));
+        let ok = match *button {
+            CraftButton::Craft(i) => recipes
+                .recipes
+                .get(i)
+                .is_some_and(|r| can_craft(&inventory, r, table)),
+            CraftButton::Smelt(i) => recipes
+                .smelting
+                .get(i)
+                .is_some_and(|r| can_smelt(&inventory, r, furnace)),
+        };
         bg.0 = match (ok, interaction) {
             (true, Interaction::Pressed) => BUTTON_PRESSED,
             (true, _) => Color::srgba(0.15, 0.45, 0.2, 0.85),
@@ -472,9 +591,11 @@ fn refresh_craft_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_status(
     clock: Res<WorldClock>,
     net: Res<NetStatus>,
+    stats: Res<PlayerStats>,
     skin: Res<PlayerSkin>,
     inventory: Res<Inventory>,
     world: Res<VoxelWorld>,
@@ -490,17 +611,45 @@ fn refresh_status(
         .map(|s| format!("{} x{}", s.item.name(), s.count))
         .unwrap_or_else(|| "empty hand".into());
     for mut text in &mut texts {
+        let net_text = if net.text.is_empty() {
+            "Offline"
+        } else {
+            net.text.as_str()
+        };
         text.0 = format!(
-            "{}  |  {} {} {}  |  {}\n{}  |  chunks {}  |  {}",
+            "HP {:.0}/{:.0}  {}  |  {}  |  {} {} {}  |  {}\n{}  |  chunks {}  |  {}",
+            stats.health,
+            stats.max_health,
+            stats.mode.name(),
             clock.clock(),
             pos.x,
             pos.y,
             pos.z,
             held,
-            net.0,
+            net_text,
             world.loaded_chunks(),
             skin.status
         );
+    }
+}
+
+fn refresh_hud_messages(
+    time: Res<Time>,
+    mut hud: ResMut<HudMessages>,
+    mut texts: Query<(&mut Text, &mut BackgroundColor), With<HudText>>,
+) {
+    let expired = hud.bypass_change_detection().tick(time.delta_secs());
+    if !(expired || hud.is_changed()) {
+        return;
+    }
+    let shown = hud.text();
+    for (mut text, mut bg) in &mut texts {
+        text.0 = shown.clone();
+        bg.0 = if shown.is_empty() {
+            Color::NONE
+        } else {
+            Color::srgba(0.0, 0.0, 0.0, 0.45)
+        };
     }
 }
 
@@ -539,6 +688,19 @@ mod tests {
     use crate::world::ChunkPos;
 
     #[test]
+    fn hud_messages_expire() {
+        let mut hud = HudMessages::default();
+        for i in 0..6 {
+            hud.push(format!("m{i}"));
+        }
+        assert_eq!(hud.messages.len(), MAX_HUD_MESSAGES);
+        assert_eq!(hud.text(), "m2\nm3\nm4\nm5");
+        assert!(!hud.tick(1.0));
+        assert!(hud.tick(HUD_MESSAGE_SECS));
+        assert!(hud.text().is_empty());
+    }
+
+    #[test]
     fn detects_nearby_crafting_table() {
         let mut world = VoxelWorld::new(1);
         world.load_chunk(ChunkPos::new(0, 0));
@@ -546,5 +708,8 @@ mod tests {
         assert!(!near_table(&world, feet));
         world.set_block(IVec3::new(7, 199, 5), BlockId::CraftingTable);
         assert!(near_table(&world, feet));
+        assert!(!near_furnace(&world, feet));
+        world.set_block(IVec3::new(4, 201, 5), BlockId::Furnace);
+        assert!(near_furnace(&world, feet));
     }
 }

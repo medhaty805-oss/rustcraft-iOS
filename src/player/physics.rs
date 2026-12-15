@@ -161,14 +161,43 @@ pub fn step_player(
     dt: f32,
     is_solid: impl Fn(IVec3) -> bool,
 ) -> Vec3 {
-    let wish = wish.clamp_length_max(1.0) * WALK_SPEED;
+    step_player_tuned(body, feet, wish, jump, dt, Tuning::default(), is_solid)
+}
+
+/// Movement multipliers (mods and potions-style effects).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tuning {
+    pub speed: f32,
+    pub jump: f32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            speed: 1.0,
+            jump: 1.0,
+        }
+    }
+}
+
+/// [`step_player`] with speed/jump multipliers.
+pub fn step_player_tuned(
+    body: &mut Body,
+    feet: Vec3,
+    wish: Vec2,
+    jump: bool,
+    dt: f32,
+    tuning: Tuning,
+    is_solid: impl Fn(IVec3) -> bool,
+) -> Vec3 {
+    let wish = wish.clamp_length_max(1.0) * WALK_SPEED * tuning.speed.clamp(0.0, 10.0);
     // Snappy on the ground, floaty in the air.
     let control = if body.on_ground { 18.0 } else { 4.0 };
     let blend = (control * dt).min(1.0);
     body.velocity.x += (wish.x - body.velocity.x) * blend;
     body.velocity.z += (wish.y - body.velocity.z) * blend;
     if jump && body.on_ground {
-        body.velocity.y = JUMP_SPEED;
+        body.velocity.y = JUMP_SPEED * tuning.jump.clamp(0.0, 5.0).sqrt();
     }
     body.velocity.y = (body.velocity.y - GRAVITY * dt).max(-TERMINAL_VELOCITY);
 
@@ -252,6 +281,24 @@ mod tests {
         let after = step_player(&mut body, feet, Vec2::ZERO, true, 1.0 / 60.0, ground);
         assert!(after.y > feet.y);
         assert!(!body.on_ground);
+    }
+
+    #[test]
+    fn tuning_scales_speed_and_jump() {
+        let fast = Tuning {
+            speed: 2.0,
+            jump: 4.0,
+        };
+        let mut a = Body {
+            on_ground: true,
+            ..Default::default()
+        };
+        let mut b = a;
+        let feet = Vec3::new(0.5, 10.0, 0.5);
+        step_player(&mut a, feet, Vec2::X, true, 0.1, ground);
+        step_player_tuned(&mut b, feet, Vec2::X, true, 0.1, fast, ground);
+        assert!(b.velocity.x > a.velocity.x * 1.5);
+        assert!(b.velocity.y > a.velocity.y * 1.5);
     }
 
     #[test]

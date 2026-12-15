@@ -1,17 +1,23 @@
 //! Transport-free session logic for the host and for clients.
 //!
-//! The functions here never touch sockets: they take decoded packets and
-//! return the packets to send plus the game events to apply. That keeps the
-//! multiplayer rules fully unit-testable.
+//! Works on decoded [`Packet`]s and returns packets to send plus game events
+//! to apply, so the multiplayer rules are unit-testable without sockets.
 
-use super::protocol::Packet;
-use crate::world::BlockId;
+use super::protocol::{
+    truncate_utf8, Packet, PlayerSnapshot, ServerInfo, WorldContent, MAX_CHAT_LEN, MAX_NAME_LEN,
+    PROTOCOL_VERSION, SKIN_BYTES,
+};
+use crate::entities::MobSnapshot;
+use crate::player::GameMode;
+use crate::ui::inventory::Item;
+use crate::world::{BlockId, CHUNK_HEIGHT};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-/// The host always uses player id 0.
+/// The host's own player id.
 pub const HOST_PLAYER_ID: u32 = 0;
-pub const PEER_TIMEOUT_SECS: f64 = 10.0;
+pub const PEER_TIMEOUT_SECS: f64 = 15.0;
+const BATCH_SIZE: usize = 1500;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outgoing {
@@ -25,26 +31,58 @@ pub enum NetEvent {
     Welcomed {
         player_id: u32,
         seed: u32,
+        time_of_day: f32,
+        game_mode: GameMode,
+        spawn: [f32; 3],
+        content: WorldContent,
+    },
+    Rejected {
+        reason: String,
     },
     PlayerJoined {
         player_id: u32,
-    },
-    PlayerMoved {
-        player_id: u32,
-        position: [f32; 3],
-        yaw: f32,
-        pitch: f32,
-    },
-    BlockChanged {
-        pos: [i32; 3],
-        block: BlockId,
-    },
-    SkinReceived {
-        player_id: u32,
-        rgba: Vec<u8>,
+        name: String,
+        skin: Vec<u8>,
     },
     PlayerLeft {
         player_id: u32,
+    },
+    PlayerMoved(PlayerSnapshot),
+    BlockChanged {
+        pos: [i32; 3],
+        block: BlockId,
+        player: u32,
+    },
+    BlockBatch(Vec<([i32; 3], BlockId)>),
+    Mobs(Vec<MobSnapshot>),
+    /// Host only: a chat line or command from a remote player.
+    ChatFrom {
+        player_id: u32,
+        name: String,
+        text: String,
+    },
+    /// Client only: a line to show.
+    ChatMessage {
+        from: Option<String>,
+        text: String,
+    },
+    Teleport([f32; 3]),
+    Give {
+        item: Item,
+        count: u32,
+    },
+    SetGameMode(GameMode),
+    TimeSync(f32),
+    Hud(String),
+    ModifyPlayer {
+        speed: Option<f32>,
+        jump: Option<f32>,
+        health: Option<f32>,
+        velocity: [Option<f32>; 3],
+    },
+    Damage {
+        amount: f32,
+        reason: String,
     },
 }
 
@@ -54,32 +92,74 @@ pub struct Output {
     pub events: Vec<NetEvent>,
 }
 
+impl Output {
+    fn send(&mut self, to: SocketAddr, packet: Packet) {
+        self.outgoing.push(Outgoing { to, packet });
+    }
+
+    pub fn extend(&mut self, other: Output) {
+        self.outgoing.extend(other.outgoing);
+        self.events.extend(other.events);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostConfig {
+    pub name: String,
+    pub motd: String,
+    pub max_players: u16,
+    pub port: u16,
+}
+
 #[derive(Clone, Debug)]
 struct Peer {
     id: u32,
+    name: String,
+    skin: Vec<u8>,
     last_seen: f64,
+    ready: bool,
 }
 
 /// Authoritative host session.
 #[derive(Clone, Debug)]
 pub struct HostSession {
+    pub config: HostConfig,
     seed: u32,
     next_id: u32,
     peers: HashMap<SocketAddr, Peer>,
-    /// Every block edit so far, replayed to players who join later.
     block_log: HashMap<[i32; 3], BlockId>,
-    skins: HashMap<u32, Vec<u8>>,
+    host_name: String,
+    host_skin: Vec<u8>,
+    content: WorldContent,
+    pub time_of_day: f32,
+    pub spawn: [f32; 3],
 }
 
 impl HostSession {
-    pub fn new(seed: u32) -> Self {
+    pub fn new(
+        config: HostConfig,
+        seed: u32,
+        host_name: &str,
+        host_skin: Vec<u8>,
+        content: WorldContent,
+    ) -> Self {
         HostSession {
+            config,
             seed,
             next_id: HOST_PLAYER_ID + 1,
             peers: HashMap::new(),
             block_log: HashMap::new(),
-            skins: HashMap::new(),
+            host_name: truncate_utf8(host_name, MAX_NAME_LEN),
+            host_skin,
+            content,
+            time_of_day: 0.0,
+            spawn: [0.5, 80.0, 0.5],
         }
+    }
+
+    /// Seeds the edit log with changes made before hosting started.
+    pub fn record_existing(&mut self, edits: impl IntoIterator<Item = ([i32; 3], BlockId)>) {
+        self.block_log.extend(edits);
     }
 
     pub fn peer_count(&self) -> usize {
@@ -90,398 +170,646 @@ impl HostSession {
         self.peers.get(addr).map(|p| p.id)
     }
 
-    fn broadcast_except(&self, except: Option<SocketAddr>, packet: &Packet, out: &mut Output) {
-        for addr in self.peers.keys() {
-            if Some(*addr) != except {
-                out.outgoing.push(Outgoing {
-                    to: *addr,
-                    packet: packet.clone(),
-                });
-            }
+    pub fn addr_of(&self, player_id: u32) -> Option<SocketAddr> {
+        self.peers
+            .iter()
+            .find(|(_, p)| p.id == player_id)
+            .map(|(a, _)| *a)
+    }
+
+    pub fn player_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.peers.values().map(|p| p.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    pub fn name_of(&self, player_id: u32) -> Option<String> {
+        if player_id == HOST_PLAYER_ID {
+            return Some(self.host_name.clone());
+        }
+        self.peers
+            .values()
+            .find(|p| p.id == player_id)
+            .map(|p| p.name.clone())
+    }
+
+    pub fn server_info(&self) -> ServerInfo {
+        ServerInfo {
+            name: self.config.name.clone(),
+            motd: self.config.motd.clone(),
+            players: self.peers.len() as u16 + 1,
+            max_players: self.config.max_players,
+            port: self.config.port,
+            mods: self
+                .content
+                .packages
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+            protocol: PROTOCOL_VERSION,
         }
     }
 
-    pub fn set_host_skin(&mut self, rgba: Vec<u8>) -> Output {
+    fn ready_peers(&self) -> impl Iterator<Item = (&SocketAddr, &Peer)> {
+        self.peers.iter().filter(|(_, p)| p.ready)
+    }
+
+    /// Sends to every ready peer except `except`.
+    pub fn broadcast(&self, packet: Packet, except: Option<SocketAddr>) -> Output {
         let mut out = Output::default();
-        let packet = Packet::Skin {
-            player_id: HOST_PLAYER_ID,
-            rgba: rgba.clone(),
-        };
-        self.broadcast_except(None, &packet, &mut out);
-        self.skins.insert(HOST_PLAYER_ID, rgba);
+        for (addr, _) in self.ready_peers() {
+            if Some(*addr) != except {
+                out.send(*addr, packet.clone());
+            }
+        }
         out
     }
 
-    /// The host's own movement, sent to every peer.
-    pub fn local_state(&self, position: [f32; 3], yaw: f32, pitch: f32) -> Output {
+    /// Sends to one player by id.
+    pub fn send_to(&self, player_id: u32, packet: Packet) -> Output {
         let mut out = Output::default();
-        self.broadcast_except(
-            None,
-            &Packet::PlayerState {
-                player_id: HOST_PLAYER_ID,
-                position,
-                yaw,
-                pitch,
-            },
-            &mut out,
-        );
+        if let Some(addr) = self.addr_of(player_id) {
+            out.send(addr, packet);
+        }
         out
     }
 
-    /// A block edited by the host player.
+    pub fn local_state(&self, mut snapshot: PlayerSnapshot) -> Output {
+        snapshot.player_id = HOST_PLAYER_ID;
+        self.broadcast(Packet::PlayerState(snapshot), None)
+    }
+
     pub fn local_block_change(&mut self, pos: [i32; 3], block: BlockId) -> Output {
-        let mut out = Output::default();
         self.block_log.insert(pos, block);
-        self.broadcast_except(None, &Packet::BlockChange { pos, block }, &mut out);
-        out
+        self.broadcast(Packet::BlockChange { pos, block }, None)
+    }
+
+    pub fn mobs(&self, mobs: Vec<MobSnapshot>) -> Output {
+        self.broadcast(Packet::Mobs { mobs }, None)
+    }
+
+    pub fn set_time(&mut self, time_of_day: f32) -> Output {
+        self.time_of_day = time_of_day;
+        self.broadcast(Packet::TimeSync { time_of_day }, None)
     }
 
     pub fn handle(&mut self, from: SocketAddr, packet: Packet, now: f64) -> Output {
         let mut out = Output::default();
-        if let Packet::Hello { .. } = packet {
-            let id = match self.peers.get_mut(&from) {
-                Some(peer) => {
+        match packet {
+            Packet::Discover { .. } => {
+                out.send(from, Packet::ServerInfo(self.server_info()));
+                return out;
+            }
+            Packet::Hello {
+                name,
+                protocol,
+                skin,
+            } => {
+                if protocol != PROTOCOL_VERSION {
+                    out.send(
+                        from,
+                        Packet::Reject {
+                            reason: format!(
+                                "version mismatch (server {PROTOCOL_VERSION}, you {protocol})"
+                            ),
+                        },
+                    );
+                    return out;
+                }
+                if let Some(peer) = self.peers.get_mut(&from) {
+                    // A duplicate Hello: the transport already resends Welcome.
                     peer.last_seen = now;
-                    peer.id
+                    return out;
                 }
-                None => {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    self.peers.insert(from, Peer { id, last_seen: now });
-                    out.events.push(NetEvent::PlayerJoined { player_id: id });
-                    id
+                if self.peers.len() + 1 >= self.config.max_players as usize {
+                    out.send(
+                        from,
+                        Packet::Reject {
+                            reason: "server is full".into(),
+                        },
+                    );
+                    return out;
                 }
-            };
-            let reply = |packet| Outgoing { to: from, packet };
-            out.outgoing.push(reply(Packet::Welcome {
-                player_id: id,
-                seed: self.seed,
-            }));
-            for (pos, block) in &self.block_log {
-                out.outgoing.push(reply(Packet::BlockChange {
-                    pos: *pos,
-                    block: *block,
-                }));
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut name = truncate_utf8(name.trim(), MAX_NAME_LEN);
+                if name.is_empty() {
+                    name = format!("Player{id}");
+                }
+                if self.peers.values().any(|p| p.name == name) || name == self.host_name {
+                    name = format!("{name}{id}");
+                }
+                let skin = if skin.len() == SKIN_BYTES {
+                    skin
+                } else {
+                    Vec::new()
+                };
+                self.peers.insert(
+                    from,
+                    Peer {
+                        id,
+                        name: name.clone(),
+                        skin: skin.clone(),
+                        last_seen: now,
+                        ready: false,
+                    },
+                );
+                out.send(
+                    from,
+                    Packet::Welcome {
+                        player_id: id,
+                        seed: self.seed,
+                        time_of_day: self.time_of_day,
+                        game_mode: GameMode::Survival,
+                        spawn: self.spawn,
+                        content: self.content.clone(),
+                    },
+                );
+                out.events.push(NetEvent::PlayerJoined {
+                    player_id: id,
+                    name,
+                    skin,
+                });
+                return out;
             }
-            for (player_id, rgba) in &self.skins {
-                if *player_id != id {
-                    out.outgoing.push(reply(Packet::Skin {
-                        player_id: *player_id,
-                        rgba: rgba.clone(),
-                    }));
-                }
-            }
-            return out;
+            _ => {}
         }
 
-        // Everything else requires a known peer; ids come from the address,
+        // Everything else requires a known peer. Ids come from the address,
         // never from the packet, so clients cannot impersonate each other.
         let Some(peer) = self.peers.get_mut(&from) else {
             return out;
         };
         peer.last_seen = now;
-        let id = peer.id;
+        let (id, name) = (peer.id, peer.name.clone());
         match packet {
-            Packet::PlayerState {
-                position,
-                yaw,
-                pitch,
-                ..
-            } => {
-                let relay = Packet::PlayerState {
-                    player_id: id,
-                    position,
-                    yaw,
-                    pitch,
-                };
-                self.broadcast_except(Some(from), &relay, &mut out);
-                out.events.push(NetEvent::PlayerMoved {
-                    player_id: id,
-                    position,
-                    yaw,
-                    pitch,
+            Packet::Ready => {
+                if peer.ready {
+                    return out;
+                }
+                peer.ready = true;
+                let skin = peer.skin.clone();
+                let changes: Vec<([i32; 3], BlockId)> =
+                    self.block_log.iter().map(|(p, b)| (*p, *b)).collect();
+                for batch in changes.chunks(BATCH_SIZE) {
+                    out.send(
+                        from,
+                        Packet::BlockBatch {
+                            changes: batch.to_vec(),
+                        },
+                    );
+                }
+                out.send(
+                    from,
+                    Packet::PlayerJoined {
+                        player_id: HOST_PLAYER_ID,
+                        name: self.host_name.clone(),
+                        skin: self.host_skin.clone(),
+                    },
+                );
+                for (addr, other) in self.ready_peers() {
+                    if *addr != from {
+                        out.send(
+                            from,
+                            Packet::PlayerJoined {
+                                player_id: other.id,
+                                name: other.name.clone(),
+                                skin: other.skin.clone(),
+                            },
+                        );
+                    }
+                }
+                out.extend(self.broadcast(
+                    Packet::PlayerJoined {
+                        player_id: id,
+                        name: name.clone(),
+                        skin,
+                    },
+                    Some(from),
+                ));
+                out.extend(self.broadcast(
+                    Packet::ChatMessage {
+                        from: None,
+                        text: format!("{name} joined the game"),
+                    },
+                    None,
+                ));
+                out.events.push(NetEvent::ChatMessage {
+                    from: None,
+                    text: format!("{name} joined the game"),
                 });
+            }
+            Packet::PlayerState(mut snap) => {
+                snap.player_id = id;
+                out.extend(self.broadcast(Packet::PlayerState(snap.clone()), Some(from)));
+                out.events.push(NetEvent::PlayerMoved(snap));
             }
             Packet::BlockChange { pos, block } => {
+                if !(0..CHUNK_HEIGHT).contains(&pos[1]) || !block.is_registered() {
+                    return out;
+                }
                 self.block_log.insert(pos, block);
-                self.broadcast_except(Some(from), &Packet::BlockChange { pos, block }, &mut out);
-                out.events.push(NetEvent::BlockChanged { pos, block });
-            }
-            Packet::Skin { rgba, .. } => {
-                self.skins.insert(id, rgba.clone());
-                let relay = Packet::Skin {
-                    player_id: id,
-                    rgba: rgba.clone(),
-                };
-                self.broadcast_except(Some(from), &relay, &mut out);
-                out.events.push(NetEvent::SkinReceived {
-                    player_id: id,
-                    rgba,
+                out.extend(self.broadcast(Packet::BlockChange { pos, block }, Some(from)));
+                out.events.push(NetEvent::BlockChanged {
+                    pos,
+                    block,
+                    player: id,
                 });
             }
-            Packet::Leave { .. } => {
-                self.peers.remove(&from);
-                self.skins.remove(&id);
-                self.broadcast_except(None, &Packet::Leave { player_id: id }, &mut out);
-                out.events.push(NetEvent::PlayerLeft { player_id: id });
+            Packet::Chat { text } => {
+                let text = truncate_utf8(text.trim(), MAX_CHAT_LEN);
+                if !text.is_empty() {
+                    out.events.push(NetEvent::ChatFrom {
+                        player_id: id,
+                        name,
+                        text,
+                    });
+                }
             }
-            Packet::KeepAlive | Packet::Hello { .. } | Packet::Welcome { .. } => {}
+            Packet::Leave => {
+                self.peers.remove(&from);
+                out.extend(self.broadcast(Packet::PlayerLeft { player_id: id }, None));
+                out.extend(self.broadcast(
+                    Packet::ChatMessage {
+                        from: None,
+                        text: format!("{name} left the game"),
+                    },
+                    None,
+                ));
+                out.events.push(NetEvent::PlayerLeft { player_id: id });
+                out.events.push(NetEvent::ChatMessage {
+                    from: None,
+                    text: format!("{name} left the game"),
+                });
+            }
+            _ => {}
         }
         out
     }
 
-    /// Drops peers that have been silent for longer than the timeout.
+    /// Drops peers that have been silent too long.
     pub fn prune(&mut self, now: f64) -> Output {
         let mut out = Output::default();
-        let stale: Vec<(SocketAddr, u32)> = self
+        let stale: Vec<(SocketAddr, u32, String)> = self
             .peers
             .iter()
             .filter(|(_, p)| now - p.last_seen > PEER_TIMEOUT_SECS)
-            .map(|(a, p)| (*a, p.id))
+            .map(|(a, p)| (*a, p.id, p.name.clone()))
             .collect();
-        for (addr, id) in stale {
+        for (addr, id, name) in stale {
             self.peers.remove(&addr);
-            self.skins.remove(&id);
+            out.extend(self.broadcast(Packet::PlayerLeft { player_id: id }, None));
             out.events.push(NetEvent::PlayerLeft { player_id: id });
-            self.broadcast_except(None, &Packet::Leave { player_id: id }, &mut out);
+            out.events.push(NetEvent::ChatMessage {
+                from: None,
+                text: format!("{name} timed out"),
+            });
         }
         out
     }
 }
 
-/// Client-side session: locks onto the first host that welcomes it.
+/// Client-side session.
 #[derive(Clone, Debug, Default)]
 pub struct ClientSession {
-    pub server: Option<SocketAddr>,
     pub player_id: Option<u32>,
 }
 
 impl ClientSession {
-    pub fn is_connected(&self) -> bool {
+    pub fn is_joined(&self) -> bool {
         self.player_id.is_some()
     }
 
-    pub fn handle(&mut self, from: SocketAddr, packet: Packet) -> Vec<NetEvent> {
-        match (self.server, &packet) {
-            (None, Packet::Welcome { .. }) => self.server = Some(from),
-            (Some(server), _) if server == from => {}
-            _ => return Vec::new(),
-        }
-        match packet {
-            Packet::Welcome { player_id, seed } => {
-                let first = self.player_id.is_none();
+    /// Maps packets from the server to events. The caller only passes
+    /// packets that came from the server's address.
+    pub fn handle(&mut self, packet: Packet) -> Vec<NetEvent> {
+        let event = match packet {
+            Packet::Welcome {
+                player_id,
+                seed,
+                time_of_day,
+                game_mode,
+                spawn,
+                content,
+            } => {
+                if self.player_id.is_some() {
+                    return Vec::new();
+                }
                 self.player_id = Some(player_id);
-                if first {
-                    vec![NetEvent::Welcomed { player_id, seed }]
-                } else {
-                    Vec::new()
+                NetEvent::Welcomed {
+                    player_id,
+                    seed,
+                    time_of_day,
+                    game_mode,
+                    spawn,
+                    content,
                 }
             }
-            Packet::PlayerState {
+            Packet::Reject { reason } => NetEvent::Rejected { reason },
+            Packet::PlayerJoined {
                 player_id,
-                position,
-                yaw,
-                pitch,
-            } if Some(player_id) != self.player_id => vec![NetEvent::PlayerMoved {
+                name,
+                skin,
+            } if Some(player_id) != self.player_id => NetEvent::PlayerJoined {
                 player_id,
-                position,
-                yaw,
-                pitch,
-            }],
-            Packet::BlockChange { pos, block } => vec![NetEvent::BlockChanged { pos, block }],
-            Packet::Skin { player_id, rgba } if Some(player_id) != self.player_id => {
-                vec![NetEvent::SkinReceived { player_id, rgba }]
+                name,
+                skin,
+            },
+            Packet::PlayerLeft { player_id } => NetEvent::PlayerLeft { player_id },
+            Packet::PlayerState(s) if Some(s.player_id) != self.player_id => {
+                NetEvent::PlayerMoved(s)
             }
-            Packet::Leave { player_id } => vec![NetEvent::PlayerLeft { player_id }],
-            _ => Vec::new(),
-        }
+            Packet::BlockChange { pos, block } => NetEvent::BlockChanged {
+                pos,
+                block,
+                player: HOST_PLAYER_ID,
+            },
+            Packet::BlockBatch { changes } => NetEvent::BlockBatch(changes),
+            Packet::Mobs { mobs } => NetEvent::Mobs(mobs),
+            Packet::ChatMessage { from, text } => NetEvent::ChatMessage { from, text },
+            Packet::Teleport { position } => NetEvent::Teleport(position),
+            Packet::GiveItem { item, count } => NetEvent::Give { item, count },
+            Packet::SetGameMode { mode } => NetEvent::SetGameMode(mode),
+            Packet::TimeSync { time_of_day } => NetEvent::TimeSync(time_of_day),
+            Packet::Hud { text } => NetEvent::Hud(text),
+            Packet::ModifyPlayer {
+                speed,
+                jump,
+                health,
+                velocity,
+            } => NetEvent::ModifyPlayer {
+                speed,
+                jump,
+                health,
+                velocity,
+            },
+            Packet::Damage { amount, reason } => NetEvent::Damage { amount, reason },
+            _ => return Vec::new(),
+        };
+        vec![event]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::protocol::SKIN_BYTES;
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([192, 168, 1, 10], port))
     }
 
-    fn hello() -> Packet {
-        Packet::Hello { name: "p".into() }
+    fn host() -> HostSession {
+        HostSession::new(
+            HostConfig {
+                name: "Test world".into(),
+                motd: "hello".into(),
+                max_players: 4,
+                port: 19132,
+            },
+            42,
+            "Host",
+            vec![1; SKIN_BYTES],
+            WorldContent::default(),
+        )
+    }
+
+    fn hello(name: &str) -> Packet {
+        Packet::Hello {
+            name: name.into(),
+            protocol: PROTOCOL_VERSION,
+            skin: vec![9; SKIN_BYTES],
+        }
+    }
+
+    fn join(h: &mut HostSession, port: u16, name: &str) -> Output {
+        h.handle(addr(port), hello(name), 0.0);
+        h.handle(addr(port), Packet::Ready, 0.0)
     }
 
     #[test]
-    fn hello_assigns_ids_and_welcomes() {
-        let mut host = HostSession::new(42);
-        let out = host.handle(addr(1), hello(), 0.0);
-        assert_eq!(out.events, vec![NetEvent::PlayerJoined { player_id: 1 }]);
-        assert_eq!(
-            out.outgoing[0].packet,
-            Packet::Welcome {
-                player_id: 1,
-                seed: 42
-            }
+    fn discovery_reply() {
+        let mut h = host();
+        let out = h.handle(
+            addr(9),
+            Packet::Discover {
+                protocol: PROTOCOL_VERSION,
+            },
+            0.0,
         );
-        // A repeated hello (lost Welcome) keeps the same id.
-        let out = host.handle(addr(1), hello(), 0.5);
-        assert!(out.events.is_empty());
-        assert_eq!(
-            out.outgoing[0].packet,
-            Packet::Welcome {
-                player_id: 1,
-                seed: 42
-            }
-        );
-        host.handle(addr(2), hello(), 1.0);
-        assert_eq!(host.peer_id(&addr(2)), Some(2));
-        assert_eq!(host.peer_count(), 2);
-    }
-
-    #[test]
-    fn states_are_relayed_with_trusted_ids() {
-        let mut host = HostSession::new(1);
-        host.handle(addr(1), hello(), 0.0);
-        host.handle(addr(2), hello(), 0.0);
-        let spoofed = Packet::PlayerState {
-            player_id: 99,
-            position: [1.0, 2.0, 3.0],
-            yaw: 0.0,
-            pitch: 0.0,
-        };
-        let out = host.handle(addr(1), spoofed, 0.1);
-        assert_eq!(out.outgoing.len(), 1);
-        assert_eq!(out.outgoing[0].to, addr(2));
         match &out.outgoing[0].packet {
-            Packet::PlayerState { player_id, .. } => assert_eq!(*player_id, 1),
+            Packet::ServerInfo(info) => {
+                assert_eq!(info.name, "Test world");
+                assert_eq!(info.players, 1);
+                assert_eq!(info.port, 19132);
+            }
             p => panic!("unexpected {p:?}"),
         }
-        assert!(matches!(
-            out.events[0],
-            NetEvent::PlayerMoved { player_id: 1, .. }
-        ));
+        assert_eq!(h.peer_count(), 0, "browsing does not join");
     }
 
     #[test]
-    fn unknown_peers_are_ignored() {
-        let mut host = HostSession::new(1);
-        let out = host.handle(
-            addr(5),
+    fn hello_welcome_ready_flow() {
+        let mut h = host();
+        h.local_block_change([1, 70, 1], BlockId::Glass);
+        let out = h.handle(addr(1), hello("Alex"), 0.0);
+        assert!(matches!(
+            out.outgoing[0].packet,
+            Packet::Welcome {
+                player_id: 1,
+                seed: 42,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&out.events[0], NetEvent::PlayerJoined { player_id: 1, name, skin } if name == "Alex" && skin.len() == SKIN_BYTES)
+        );
+        assert!(
+            h.handle(addr(1), hello("Alex"), 0.5).outgoing.is_empty(),
+            "duplicate hello"
+        );
+        let out = h.handle(addr(1), Packet::Ready, 1.0);
+        assert!(out
+            .outgoing
+            .iter()
+            .any(|o| matches!(&o.packet, Packet::BlockBatch { changes } if changes.len() == 1)));
+        assert!(out
+            .outgoing
+            .iter()
+            .any(|o| matches!(&o.packet, Packet::PlayerJoined { player_id: 0, .. })));
+        // Second player learns about the first and vice versa.
+        let out = join(&mut h, 2, "Alex");
+        let to_new: Vec<_> = out.outgoing.iter().filter(|o| o.to == addr(2)).collect();
+        assert!(to_new
+            .iter()
+            .any(|o| matches!(o.packet, Packet::PlayerJoined { player_id: 1, .. })));
+        assert!(out
+            .outgoing
+            .iter()
+            .any(|o| o.to == addr(1) && matches!(&o.packet, Packet::PlayerJoined { player_id: 2, name, .. } if name == "Alex2")));
+    }
+
+    #[test]
+    fn rejects_wrong_version_and_full_server() {
+        let mut h = host();
+        let out = h.handle(
+            addr(1),
+            Packet::Hello {
+                name: "x".into(),
+                protocol: 1,
+                skin: vec![],
+            },
+            0.0,
+        );
+        assert!(matches!(out.outgoing[0].packet, Packet::Reject { .. }));
+        for i in 0..3 {
+            join(&mut h, 10 + i, "p");
+        }
+        let out = h.handle(addr(99), hello("late"), 0.0);
+        assert!(
+            matches!(&out.outgoing[0].packet, Packet::Reject { reason } if reason.contains("full"))
+        );
+    }
+
+    #[test]
+    fn relays_use_trusted_ids_and_skip_unready() {
+        let mut h = host();
+        join(&mut h, 1, "a");
+        join(&mut h, 2, "b");
+        h.handle(addr(3), hello("c"), 0.0); // not ready yet
+        let snap = PlayerSnapshot {
+            player_id: 99,
+            position: [1.0, 2.0, 3.0],
+            ..Default::default()
+        };
+        let out = h.handle(addr(1), Packet::PlayerState(snap), 0.1);
+        assert_eq!(out.outgoing.len(), 1);
+        assert_eq!(out.outgoing[0].to, addr(2));
+        assert!(matches!(&out.outgoing[0].packet, Packet::PlayerState(s) if s.player_id == 1));
+        assert!(matches!(&out.events[0], NetEvent::PlayerMoved(s) if s.player_id == 1));
+    }
+
+    #[test]
+    fn block_changes_are_validated_logged_and_relayed() {
+        let mut h = host();
+        join(&mut h, 1, "a");
+        join(&mut h, 2, "b");
+        let out = h.handle(
+            addr(1),
             Packet::BlockChange {
-                pos: [0; 3],
+                pos: [0, 300, 0],
                 block: BlockId::Dirt,
             },
             0.0,
         );
-        assert_eq!(out, Output::default());
-    }
-
-    #[test]
-    fn late_joiners_receive_block_log_and_skins() {
-        let mut host = HostSession::new(1);
-        host.local_block_change([1, 2, 3], BlockId::Glass);
-        host.set_host_skin(vec![7; SKIN_BYTES]);
-        host.handle(addr(1), hello(), 0.0);
-        let out = host.handle(
+        assert_eq!(out, Output::default(), "out of range");
+        let out = h.handle(
             addr(1),
             Packet::BlockChange {
-                pos: [4, 5, 6],
-                block: BlockId::Air,
+                pos: [0, 70, 0],
+                block: BlockId(250),
             },
-            0.1,
+            0.0,
+        );
+        assert_eq!(out, Output::default(), "unknown block");
+        let out = h.handle(
+            addr(1),
+            Packet::BlockChange {
+                pos: [0, 70, 0],
+                block: BlockId::Dirt,
+            },
+            0.0,
         );
         assert_eq!(
             out.events,
             vec![NetEvent::BlockChanged {
-                pos: [4, 5, 6],
-                block: BlockId::Air
+                pos: [0, 70, 0],
+                block: BlockId::Dirt,
+                player: 1
             }]
         );
-        let out = host.handle(addr(2), hello(), 0.2);
-        let changes = out
+        assert_eq!(out.outgoing.len(), 1);
+        let out = join(&mut h, 3, "c");
+        assert!(out
             .outgoing
             .iter()
-            .filter(|o| matches!(o.packet, Packet::BlockChange { .. }))
-            .count();
-        let skins = out
-            .outgoing
-            .iter()
-            .filter(|o| matches!(o.packet, Packet::Skin { .. }))
-            .count();
-        assert_eq!(changes, 2);
-        assert_eq!(skins, 1);
+            .any(|o| matches!(&o.packet, Packet::BlockBatch { changes } if changes.len() == 1)));
     }
 
     #[test]
-    fn leave_and_timeout() {
-        let mut host = HostSession::new(1);
-        host.handle(addr(1), hello(), 0.0);
-        host.handle(addr(2), hello(), 0.0);
-        let out = host.handle(addr(1), Packet::Leave { player_id: 1 }, 1.0);
-        assert_eq!(out.events, vec![NetEvent::PlayerLeft { player_id: 1 }]);
-        assert_eq!(host.peer_count(), 1);
-        assert!(host.prune(5.0).events.is_empty());
-        let out = host.prune(20.0);
-        assert_eq!(out.events, vec![NetEvent::PlayerLeft { player_id: 2 }]);
-        assert_eq!(host.peer_count(), 0);
-    }
-
-    #[test]
-    fn client_locks_onto_first_host() {
-        let mut client = ClientSession::default();
-        assert!(client.handle(addr(9), Packet::KeepAlive).is_empty());
-        let ev = client.handle(
+    fn chat_leave_and_timeouts() {
+        let mut h = host();
+        join(&mut h, 1, "a");
+        join(&mut h, 2, "b");
+        let out = h.handle(
             addr(1),
-            Packet::Welcome {
-                player_id: 4,
-                seed: 77,
+            Packet::Chat {
+                text: "  /time set day ".into(),
             },
+            1.0,
         );
         assert_eq!(
-            ev,
-            vec![NetEvent::Welcomed {
-                player_id: 4,
-                seed: 77
+            out.events,
+            vec![NetEvent::ChatFrom {
+                player_id: 1,
+                name: "a".into(),
+                text: "/time set day".into()
             }]
         );
-        assert!(client.is_connected());
-        // A second host answering the broadcast is ignored.
-        assert!(client
-            .handle(
-                addr(2),
-                Packet::Welcome {
-                    player_id: 1,
-                    seed: 1
-                }
-            )
-            .is_empty());
-        // Our own echoed state is ignored; others are reported.
-        let own = Packet::PlayerState {
+        let out = h.handle(addr(1), Packet::Leave, 2.0);
+        assert!(out.events.contains(&NetEvent::PlayerLeft { player_id: 1 }));
+        assert_eq!(h.peer_count(), 1);
+        assert!(h.prune(10.0).events.is_empty());
+        assert!(h
+            .prune(30.0)
+            .events
+            .contains(&NetEvent::PlayerLeft { player_id: 2 }));
+        // Unknown peers are ignored.
+        assert_eq!(
+            h.handle(addr(7), Packet::Chat { text: "hi".into() }, 0.0),
+            Output::default()
+        );
+    }
+
+    #[test]
+    fn client_session_maps_packets() {
+        let mut c = ClientSession::default();
+        let welcome = Packet::Welcome {
             player_id: 4,
-            position: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
+            seed: 7,
+            time_of_day: 0.5,
+            game_mode: GameMode::Survival,
+            spawn: [0.0; 3],
+            content: WorldContent::default(),
         };
-        assert!(client.handle(addr(1), own).is_empty());
-        let other = Packet::PlayerState {
-            player_id: 0,
-            position: [0.0; 3],
-            yaw: 0.0,
-            pitch: 0.0,
+        assert!(matches!(
+            c.handle(welcome.clone())[0],
+            NetEvent::Welcomed {
+                player_id: 4,
+                seed: 7,
+                ..
+            }
+        ));
+        assert!(c.handle(welcome).is_empty(), "only once");
+        let own = PlayerSnapshot {
+            player_id: 4,
+            ..Default::default()
         };
-        assert_eq!(client.handle(addr(1), other).len(), 1);
-        let ev = client.handle(
-            addr(1),
-            Packet::BlockChange {
-                pos: [1, 1, 1],
-                block: BlockId::Sand,
-            },
+        assert!(
+            c.handle(Packet::PlayerState(own)).is_empty(),
+            "own echo ignored"
         );
         assert_eq!(
-            ev,
-            vec![NetEvent::BlockChanged {
-                pos: [1, 1, 1],
-                block: BlockId::Sand
+            c.handle(Packet::TimeSync { time_of_day: 0.25 }),
+            vec![NetEvent::TimeSync(0.25)]
+        );
+        assert_eq!(
+            c.handle(Packet::GiveItem {
+                item: Item::Stick,
+                count: 3
+            }),
+            vec![NetEvent::Give {
+                item: Item::Stick,
+                count: 3
             }]
         );
     }

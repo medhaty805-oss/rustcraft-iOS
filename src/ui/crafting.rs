@@ -2,7 +2,50 @@
 
 use super::inventory::{Inventory, Item, ItemStack};
 use crate::world::BlockId;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+fn one() -> u32 {
+    1
+}
+
+/// Data form of a crafting recipe, shared by `recipes.json` and Lua's
+/// `register_recipe`. Either `pattern` + `key` (shaped) or `ingredients`
+/// (shapeless).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecipeDef {
+    #[serde(default)]
+    pub pattern: Vec<String>,
+    #[serde(default)]
+    pub key: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ingredients: Vec<String>,
+    pub output: String,
+    #[serde(default = "one")]
+    pub count: u32,
+}
+
+/// Data form of a furnace recipe.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SmeltingDef {
+    pub input: String,
+    pub output: String,
+    #[serde(default = "one")]
+    pub count: u32,
+}
+
+/// Contents of a pack's `recipes.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecipePack {
+    #[serde(default)]
+    pub crafting: Vec<RecipeDef>,
+    #[serde(default)]
+    pub smelting: Vec<SmeltingDef>,
+}
+
+fn parse_item(key: &str) -> Result<Item, String> {
+    Item::from_key(key).ok_or_else(|| format!("unknown item '{key}'"))
+}
 
 /// A rectangular crafting grid (2×2 in the inventory, 3×3 at a table).
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +105,8 @@ impl CraftingGrid {
 pub struct Recipe {
     pub pattern: CraftingGrid,
     pub output: ItemStack,
+    /// Shapeless recipes match any arrangement of their ingredients.
+    pub shapeless: bool,
 }
 
 impl Recipe {
@@ -78,7 +123,57 @@ impl Recipe {
         Recipe {
             pattern: grid.trimmed(),
             output,
+            shapeless: false,
         }
+    }
+
+    /// A recipe whose ingredients may be placed anywhere.
+    pub fn shapeless(ingredients: &[Item], output: ItemStack) -> Recipe {
+        let mut grid = CraftingGrid::new(ingredients.len(), 1);
+        for (x, item) in ingredients.iter().enumerate() {
+            grid.set(x, 0, Some(*item));
+        }
+        Recipe {
+            pattern: grid,
+            output,
+            shapeless: true,
+        }
+    }
+
+    /// Builds a recipe from its data form, resolving item keys.
+    pub fn from_def(def: &RecipeDef) -> Result<Recipe, String> {
+        let output = ItemStack::new(parse_item(&def.output)?, def.count.clamp(1, 64));
+        if !def.ingredients.is_empty() {
+            if def.ingredients.len() > 9 {
+                return Err("a shapeless recipe takes at most 9 ingredients".into());
+            }
+            let items = def
+                .ingredients
+                .iter()
+                .map(|k| parse_item(k))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(Recipe::shapeless(&items, output));
+        }
+        if def.pattern.is_empty()
+            || def.pattern.len() > 3
+            || def.pattern.iter().any(|r| r.chars().count() > 3)
+        {
+            return Err("pattern must be 1-3 rows of 1-3 characters".into());
+        }
+        let mut key = Vec::new();
+        for (k, item) in &def.key {
+            let mut chars = k.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return Err(format!("recipe key '{k}' must be a single character"));
+            };
+            key.push((c, parse_item(item)?));
+        }
+        let pattern: Vec<&str> = def.pattern.iter().map(String::as_str).collect();
+        let recipe = Recipe::shaped(&pattern, &key, output);
+        if recipe.pattern.cells.iter().all(Option::is_none) {
+            return Err("recipe pattern has no ingredients".into());
+        }
+        Ok(recipe)
     }
 
     /// Recipes larger than 2×2 need a crafting table.
@@ -86,9 +181,17 @@ impl Recipe {
         self.pattern.width > 2 || self.pattern.height > 2
     }
 
-    /// Whether the grid contents match this recipe exactly.
+    /// Whether the grid contents match this recipe.
     pub fn matches(&self, grid: &CraftingGrid) -> bool {
-        grid.trimmed() == self.pattern
+        if self.shapeless {
+            let mut have: Vec<Item> = grid.cells.iter().flatten().copied().collect();
+            let mut want: Vec<Item> = self.pattern.cells.iter().flatten().copied().collect();
+            have.sort();
+            want.sort();
+            have == want
+        } else {
+            grid.trimmed() == self.pattern
+        }
     }
 
     /// Total ingredient counts, for crafting straight from the inventory.
@@ -115,10 +218,36 @@ impl Recipe {
     }
 }
 
-/// All known recipes.
+/// A furnace recipe (instant here; fuel is not simulated).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmeltingRecipe {
+    pub input: Item,
+    pub output: ItemStack,
+}
+
+impl SmeltingRecipe {
+    pub fn from_def(def: &SmeltingDef) -> Result<SmeltingRecipe, String> {
+        Ok(SmeltingRecipe {
+            input: parse_item(&def.input)?,
+            output: ItemStack::new(parse_item(&def.output)?, def.count.clamp(1, 64)),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "{}x {} <- smelt {}",
+            self.output.count,
+            self.output.item.name(),
+            self.input.name()
+        )
+    }
+}
+
+/// All known recipes, built-in plus mod-registered.
 #[derive(Clone, Debug)]
 pub struct RecipeBook {
     pub recipes: Vec<Recipe>,
+    pub smelting: Vec<SmeltingRecipe>,
 }
 
 impl Default for RecipeBook {
@@ -152,20 +281,65 @@ impl Default for RecipeBook {
                     &[('C', cobble), ('S', stick)],
                     ItemStack::new(Item::StonePickaxe, 1),
                 ),
+                Recipe::shaped(
+                    &["CCC", "C C", "CCC"],
+                    &[('C', cobble)],
+                    ItemStack::new(BlockId::Furnace, 1),
+                ),
+            ],
+            smelting: vec![
+                SmeltingRecipe {
+                    input: sand,
+                    output: ItemStack::new(BlockId::Glass, 1),
+                },
+                SmeltingRecipe {
+                    input: cobble,
+                    output: ItemStack::new(BlockId::Stone, 1),
+                },
             ],
         }
     }
 }
 
 impl RecipeBook {
-    /// Finds the recipe whose pattern matches the grid.
+    /// Finds the recipe that matches the grid.
     pub fn find(&self, grid: &CraftingGrid) -> Option<&Recipe> {
-        let trimmed = grid.trimmed();
-        if trimmed.width > grid.width.max(3) {
-            return None;
-        }
-        self.recipes.iter().find(|r| r.pattern == trimmed)
+        self.recipes.iter().find(|r| r.matches(grid))
     }
+
+    /// Adds every recipe of a pack, returning messages for invalid entries.
+    pub fn add_pack(&mut self, pack: &RecipePack) -> Vec<String> {
+        let mut errors = Vec::new();
+        for def in &pack.crafting {
+            match Recipe::from_def(def) {
+                Ok(r) => self.recipes.push(r),
+                Err(e) => errors.push(format!("recipe for '{}': {e}", def.output)),
+            }
+        }
+        for def in &pack.smelting {
+            match SmeltingRecipe::from_def(def) {
+                Ok(r) => self.smelting.push(r),
+                Err(e) => errors.push(format!("smelting '{}': {e}", def.input)),
+            }
+        }
+        errors
+    }
+}
+
+/// Smelts one item if a furnace is nearby. Returns false if impossible.
+pub fn smelt(inventory: &mut Inventory, recipe: &SmeltingRecipe, near_furnace: bool) -> bool {
+    if !can_smelt(inventory, recipe, near_furnace) {
+        return false;
+    }
+    inventory.remove(recipe.input, 1);
+    inventory.add(recipe.output.item, recipe.output.count);
+    true
+}
+
+pub fn can_smelt(inventory: &Inventory, recipe: &SmeltingRecipe, near_furnace: bool) -> bool {
+    near_furnace
+        && inventory.count(recipe.input) >= 1
+        && inventory.can_fit(recipe.output.item, recipe.output.count)
 }
 
 /// Whether the inventory holds the ingredients (and room for the result).
@@ -261,6 +435,48 @@ mod tests {
         assert!(inv.has_pickaxe());
         assert_eq!(inv.count(BlockId::Planks), 3);
         assert_eq!(inv.count(Item::Stick), 2);
+    }
+
+    #[test]
+    fn recipes_from_json_data() {
+        let json = r#"{
+            "crafting": [
+                { "pattern": ["SS", "SS"], "key": { "S": "stick" }, "output": "planks", "count": 2 },
+                { "ingredients": ["dirt", "sand"], "output": "grass" },
+                { "pattern": ["X"], "key": { "X": "unobtainium" }, "output": "dirt" }
+            ],
+            "smelting": [ { "input": "wood", "output": "planks", "count": 2 } ]
+        }"#;
+        let pack: RecipePack = serde_json::from_str(json).unwrap();
+        let mut book = RecipeBook::default();
+        let before = book.recipes.len();
+        let errors = book.add_pack(&pack);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("unobtainium"));
+        assert_eq!(book.recipes.len(), before + 2);
+        let shapeless = book.recipes.last().unwrap();
+        assert!(shapeless.shapeless);
+        let mut grid = CraftingGrid::new(3, 3);
+        grid.set(2, 2, Some(Item::Block(BlockId::Dirt)));
+        grid.set(0, 1, Some(Item::Block(BlockId::Sand)));
+        assert_eq!(
+            book.find(&grid).unwrap().output.item,
+            Item::Block(BlockId::Grass)
+        );
+        assert_eq!(book.smelting.len(), 3);
+    }
+
+    #[test]
+    fn smelting_needs_a_furnace() {
+        let book = RecipeBook::default();
+        let mut inv = Inventory::default();
+        inv.add(BlockId::Sand, 2);
+        let glass = &book.smelting[0];
+        assert!(!smelt(&mut inv, glass, false));
+        assert!(smelt(&mut inv, glass, true));
+        assert_eq!(inv.count(BlockId::Glass), 1);
+        assert_eq!(inv.count(BlockId::Sand), 1);
+        assert!(glass.describe().contains("smelt Sand"));
     }
 
     #[test]

@@ -355,11 +355,63 @@ pub struct SkinAssets {
     pub parts: Vec<(BodyPart, Handle<Mesh>)>,
     pub local_material: Handle<StandardMaterial>,
     pub default_skin: Handle<Image>,
+    pub held_cube: Handle<Mesh>,
+    /// Template material for held items (each model clones it).
+    pub held_material: Handle<StandardMaterial>,
 }
 
 /// Root entity of a player model.
 #[derive(Component)]
 pub struct PlayerModel;
+
+/// Animation inputs for a player model (set by the local player or from
+/// network snapshots).
+#[derive(Component, Debug, Default, Clone)]
+pub struct ModelAnimation {
+    pub walk_speed: f32,
+    pub swinging: bool,
+    pub held: Option<crate::ui::inventory::Item>,
+    /// Accumulated walk cycle (radians).
+    pub phase: f32,
+    pub swing_time: f32,
+}
+
+/// A limb pivot (shoulder or hip) that rotates around X while animating.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct Limb(pub BodyPart);
+
+/// The cube shown in a model's right hand.
+#[derive(Component)]
+pub struct HeldItemCube;
+
+/// Joint position (model pixels) a limb rotates around.
+pub fn limb_pivot(part: BodyPart) -> Option<Vec3> {
+    match part {
+        BodyPart::RightArm | BodyPart::LeftArm | BodyPart::RightLeg | BodyPart::LeftLeg => {
+            Some(part.model_center() + Vec3::Y * part.size().y as f32 * 0.5)
+        }
+        _ => None,
+    }
+}
+
+/// Limb pitch (radians) for a walk phase and arm swing progress (0..1).
+pub fn limb_angle(part: BodyPart, phase: f32, amplitude: f32, swing: f32) -> f32 {
+    let walk = phase.sin() * amplitude;
+    match part {
+        BodyPart::RightLeg => walk,
+        BodyPart::LeftLeg => -walk,
+        BodyPart::LeftArm => walk * 0.8,
+        BodyPart::RightArm => {
+            if swing > 0.0 {
+                // Chop forward and back over the swing.
+                -(swing * std::f32::consts::PI).sin() * 1.4
+            } else {
+                -walk * 0.8
+            }
+        }
+        _ => 0.0,
+    }
+}
 
 pub fn skin_material(image: Handle<Image>) -> StandardMaterial {
     StandardMaterial {
@@ -378,17 +430,109 @@ pub fn spawn_player_model(
     transform: Transform,
 ) -> Entity {
     commands
-        .spawn((PlayerModel, transform, Visibility::default()))
+        .spawn((
+            PlayerModel,
+            ModelAnimation::default(),
+            transform,
+            Visibility::default(),
+        ))
         .with_children(|parent| {
             for (part, mesh) in &assets.parts {
-                parent.spawn((
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(material.clone()),
-                    Transform::from_translation(part.model_center() * PIXEL_SCALE),
-                ));
+                let mesh_bundle = (Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()));
+                match limb_pivot(*part) {
+                    Some(pivot) => {
+                        parent
+                            .spawn((
+                                Limb(*part),
+                                Transform::from_translation(pivot * PIXEL_SCALE),
+                                Visibility::default(),
+                            ))
+                            .with_children(|limb| {
+                                limb.spawn((
+                                    mesh_bundle,
+                                    Transform::from_translation(
+                                        (part.model_center() - pivot) * PIXEL_SCALE,
+                                    ),
+                                ));
+                                if *part == BodyPart::RightArm {
+                                    limb.spawn((
+                                        HeldItemCube,
+                                        Mesh3d(assets.held_cube.clone()),
+                                        MeshMaterial3d(assets.held_material.clone()),
+                                        Transform::from_translation(
+                                            Vec3::new(0.0, -11.0, -2.5) * PIXEL_SCALE,
+                                        ),
+                                        Visibility::Hidden,
+                                    ));
+                                }
+                            });
+                    }
+                    None => {
+                        parent.spawn((
+                            mesh_bundle,
+                            Transform::from_translation(part.model_center() * PIXEL_SCALE),
+                        ));
+                    }
+                }
             }
         })
         .id()
+}
+
+/// Advances walk cycles and poses limbs.
+#[allow(clippy::type_complexity)]
+pub fn animate_player_models(
+    time: Res<Time>,
+    mut models: Query<(&mut ModelAnimation, &Children), With<PlayerModel>>,
+    mut limbs: Query<(&Limb, &mut Transform, Option<&Children>)>,
+    mut held: Query<
+        (&mut Visibility, &mut MeshMaterial3d<StandardMaterial>),
+        (With<HeldItemCube>, Without<Limb>),
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut item_materials: Local<
+        bevy::utils::HashMap<crate::ui::inventory::Item, Handle<StandardMaterial>>,
+    >,
+) {
+    let dt = time.delta_secs();
+    for (mut anim, children) in &mut models {
+        let speed = anim.walk_speed;
+        anim.phase = (anim.phase + dt * speed * 2.2) % std::f32::consts::TAU;
+        anim.swing_time = if anim.swinging {
+            (anim.swing_time + dt / crate::player::SWING_SECS).min(1.0)
+        } else {
+            0.0
+        };
+        let amplitude = (speed / 4.0).min(1.0) * 0.9;
+        for child in children.iter() {
+            let Ok((limb, mut transform, limb_children)) = limbs.get_mut(*child) else {
+                continue;
+            };
+            transform.rotation =
+                Quat::from_rotation_x(limb_angle(limb.0, anim.phase, amplitude, anim.swing_time));
+            for grandchild in limb_children.into_iter().flat_map(|c| c.iter()) {
+                if let Ok((mut vis, mut material)) = held.get_mut(*grandchild) {
+                    match anim.held {
+                        Some(item) => {
+                            *vis = Visibility::Inherited;
+                            let handle = item_materials.entry(item).or_insert_with(|| {
+                                let [r, g, b, _] = item.color();
+                                materials.add(StandardMaterial {
+                                    base_color: Color::srgb(r, g, b),
+                                    perceptual_roughness: 0.9,
+                                    ..default()
+                                })
+                            });
+                            if material.0 != *handle {
+                                material.0 = handle.clone();
+                            }
+                        }
+                        None => *vis = Visibility::Hidden,
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct SkinPlugin;
@@ -405,7 +549,8 @@ impl Plugin for SkinPlugin {
         };
         info!("{status}");
         app.insert_resource(PlayerSkin { skin, status })
-            .add_systems(PreStartup, setup_skin_assets);
+            .add_systems(PreStartup, setup_skin_assets)
+            .add_systems(Update, animate_player_models);
     }
 }
 
@@ -426,6 +571,8 @@ fn setup_skin_assets(
         parts,
         local_material: materials.add(skin_material(local)),
         default_skin,
+        held_cube: meshes.add(Cuboid::new(0.25, 0.25, 0.25)),
+        held_material: materials.add(StandardMaterial::default()),
     });
 }
 
@@ -506,6 +653,22 @@ mod tests {
         assert_eq!(skin.pixel(x, y + 6)[3], 255);
         let [hx, hy, _, _] = face_rect(BodyPart::Head, Face::Front);
         assert_eq!(skin.pixel(hx + 1, hy + 4), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn limbs_swing_opposite_while_walking() {
+        assert!(limb_pivot(BodyPart::Head).is_none());
+        let hip = limb_pivot(BodyPart::RightLeg).unwrap();
+        assert_eq!(hip.y, 12.0, "legs pivot at the hip");
+        let phase = std::f32::consts::FRAC_PI_2;
+        let r = limb_angle(BodyPart::RightLeg, phase, 0.8, 0.0);
+        let l = limb_angle(BodyPart::LeftLeg, phase, 0.8, 0.0);
+        assert!(r > 0.0 && (r + l).abs() < 1e-6);
+        assert_eq!(limb_angle(BodyPart::RightLeg, phase, 0.0, 0.0), 0.0, "idle");
+        assert!(
+            limb_angle(BodyPart::RightArm, 0.0, 0.0, 0.5) < -1.0,
+            "swing raises the arm"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::block::BlockId;
 use super::chunk::{Chunk, CHUNK_HEIGHT, CHUNK_SIZE};
 use bevy::math::IVec3;
+use std::collections::BTreeMap;
 
 const DIMS: [i32; 3] = [CHUNK_SIZE, CHUNK_HEIGHT, CHUNK_SIZE];
 
@@ -26,33 +27,39 @@ impl MeshData {
         self.indices.len() / 6
     }
 
+    /// Appends a quad. UVs are derived from the corner positions (one texture
+    /// tile per block, upright on side faces) so a repeating texture tiles
+    /// correctly across merged greedy quads.
     fn push_quad(
         &mut self,
         corners: [[f32; 3]; 4],
         normal: [f32; 3],
-        size: [f32; 2],
+        axis: usize,
         color: [f32; 4],
     ) {
         let base = self.positions.len() as u32;
         self.positions.extend_from_slice(&corners);
         self.normals.extend_from_slice(&[normal; 4]);
-        self.uvs.extend_from_slice(&[
-            [0.0, 0.0],
-            [size[0], 0.0],
-            [size[0], size[1]],
-            [0.0, size[1]],
-        ]);
+        for c in corners {
+            self.uvs.push(match axis {
+                0 => [c[2], -c[1]],
+                1 => [c[0], c[2]],
+                _ => [c[0], -c[1]],
+            });
+        }
         self.colors.extend_from_slice(&[color; 4]);
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 }
 
-/// Opaque and alpha-blended geometry of a chunk.
+/// Geometry of a chunk: one vertex-coloured opaque mesh, one alpha-blended
+/// mesh, and one mesh per block that has its own material (texture/light).
 #[derive(Clone, Debug, Default)]
 pub struct ChunkMeshes {
     pub opaque: MeshData,
     pub translucent: MeshData,
+    pub per_block: BTreeMap<BlockId, MeshData>,
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -63,15 +70,23 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-/// Vertex colour of a block face, with a little directional shading baked in so
-/// shapes stay readable at night when the sun contributes nothing.
-fn face_color(block: BlockId, axis: usize, positive: bool) -> [f32; 4] {
-    let shade = match (axis, positive) {
+fn face_shade(axis: usize, positive: bool) -> f32 {
+    match (axis, positive) {
         (1, true) => 1.0,
         (1, false) => 0.55,
         (0, _) => 0.82,
         _ => 0.72,
-    };
+    }
+}
+
+/// Vertex colour of a block face, with a little directional shading baked in so
+/// shapes stay readable at night when the sun contributes nothing. Blocks with
+/// their own material only get the shading (the material supplies colour).
+fn face_color(block: BlockId, axis: usize, positive: bool) -> [f32; 4] {
+    let shade = face_shade(axis, positive);
+    if block.has_own_material() {
+        return [shade, shade, shade, 1.0];
+    }
     let [r, g, b, a] = block.color();
     [
         srgb_to_linear(r) * shade,
@@ -190,17 +205,14 @@ pub fn greedy_mesh(chunk: &Chunk, outside: impl Fn(IVec3) -> BlockId) -> ChunkMe
                         };
                         let mut normal = [0.0f32; 3];
                         normal[axis] = if positive { 1.0 } else { -1.0 };
-                        let size = if positive {
-                            [width as f32, height as f32]
-                        } else {
-                            [height as f32, width as f32]
-                        };
-                        let target = if block.is_translucent() {
+                        let target = if block.has_own_material() {
+                            meshes.per_block.entry(block).or_default()
+                        } else if block.is_translucent() {
                             &mut meshes.translucent
                         } else {
                             &mut meshes.opaque
                         };
-                        target.push_quad(corners, normal, size, face_color(block, axis, positive));
+                        target.push_quad(corners, normal, axis, face_color(block, axis, positive));
                         i += width;
                     }
                 }
@@ -304,6 +316,30 @@ mod tests {
             let dot = n[0] * expected[0] + n[1] * expected[1] + n[2] * expected[2];
             assert!(dot > 0.0, "quad {q} is wound against its normal");
         }
+    }
+
+    #[test]
+    fn own_material_blocks_get_their_own_mesh() {
+        let _guard = crate::world::block::TEST_REGISTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::world::block::reset_custom();
+        let glow = crate::world::block::register(crate::world::block::BlockDef {
+            light_level: 12,
+            ..crate::world::block::BlockDef::opaque("mesh_test_glow", "Glow", [1.0; 4])
+        })
+        .unwrap();
+        let mut chunk = Chunk::new(ChunkPos::default());
+        chunk.set(IVec3::new(2, 2, 2), glow);
+        chunk.set(IVec3::new(3, 2, 2), BlockId::Stone);
+        let m = greedy_mesh(&chunk, air);
+        assert_eq!(m.per_block.get(&glow).map(|d| d.quad_count()), Some(5));
+        assert_eq!(m.opaque.quad_count(), 5);
+        // Side-face UVs are world aligned: one unit per block.
+        let d = &m.per_block[&glow];
+        let us: Vec<f32> = d.uvs.iter().map(|uv| uv[0]).collect();
+        assert!(us.iter().all(|u| u.fract() == 0.0));
+        crate::world::block::reset_custom();
     }
 
     #[test]
