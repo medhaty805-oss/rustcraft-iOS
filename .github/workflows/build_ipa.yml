@@ -2,10 +2,26 @@ name: Build iOS IPA
 on:
   push:
     branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+
+      - name: Format, lint and test
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
   build-ipa:
+    needs: test
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,7 +32,7 @@ jobs:
           brew install xcodegen
 
       - name: Build Rust Static Library
-        run: cargo build --release --target aarch64-apple-ios
+        run: cargo build --release --target aarch64-apple-ios --lib
 
       - name: Generate Xcode Project & Unsigned IPA
         run: |

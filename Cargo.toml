@@ -1,0 +1,56 @@
+[package]
+name = "rustcraft"
+version = "0.1.0"
+edition = "2021"
+description = "RustCraft iOS - a modular voxel sandbox game built with Bevy"
+license = "MIT"
+publish = false
+
+[lib]
+name = "rustcraft"
+path = "src/lib.rs"
+# staticlib is linked into the Xcode app target on iOS, rlib is used by tests
+# and the desktop binary.
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "rustcraft-desktop"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { version = "0.15", default-features = false, features = [
+    "bevy_asset",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_state",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_window",
+    "bevy_winit",
+    "default_font",
+    "multi_threaded",
+    "tonemapping_luts",
+    "ktx2",
+    "zstd",
+] }
+noise = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# winit refuses to build on Linux without a windowing backend; x11 loads its
+# libraries at runtime so no system packages are required to compile.
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy = { version = "0.15", default-features = false, features = ["x11"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

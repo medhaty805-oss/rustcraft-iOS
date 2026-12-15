@@ -1,0 +1,58 @@
+# XcodeGen spec: `xcodegen generate` produces RustCraft.xcodeproj.
+# Build the Rust library first:
+#   cargo build --release --target aarch64-apple-ios --lib
+name: RustCraft
+options:
+  bundleIdPrefix: com.rustcraft
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  RustCraft:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: ios
+    settings:
+      base:
+        PRODUCT_NAME: RustCraft
+        PRODUCT_BUNDLE_IDENTIFIER: com.rustcraft.ios
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: NO
+        ENABLE_BITCODE: NO
+        DEAD_CODE_STRIPPING: YES
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lrustcraft"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: UIKit.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: AudioToolbox.framework
+      - sdk: GameController.framework
+      - sdk: Security.framework
+      - sdk: libc++.tbd
+schemes:
+  RustCraft:
+    build:
+      targets:
+        RustCraft: all
+    run:
+      config: Debug
+    archive:
+      config: Release
